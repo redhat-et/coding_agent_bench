@@ -81,7 +81,9 @@ def _operation_rejection_is_capacity(args: list[str], status: dict) -> bool:
         if detail.get("not_enough_resources"):
             return True
     if status.get("code") == 8:
-        return any(marker in text for marker in ("schedule timeout", "insufficient", "resource"))
+        # RESOURCE_EXHAUSTED also covers quota, so require wording that names
+        # scheduling or hardware; a bare "resource" is not evidence.
+        return any(marker in text for marker in ("schedule timeout", "insufficient hardware", "not enough"))
     return False
 
 
@@ -514,11 +516,12 @@ class NebiusInstanceManager:
                     detail = json.dumps(status)
                     if _operation_rejection_is_capacity(args, status):
                         error = NebiusCapacityError(args, 1, detail, "")
-                        # A settled operation is a conclusive provider verdict,
-                        # unlike a signal/transport failure of the CLI itself.
-                        error.operation_verdict = True
-                        raise error
-                    raise NebiusCommandError(args, 1, detail, "")
+                    else:
+                        error = NebiusCommandError(args, 1, detail, "")
+                    # A settled operation is a conclusive provider verdict,
+                    # unlike a signal/transport failure of the CLI itself.
+                    error.operation_verdict = True
+                    raise error
                 return document
             if time.monotonic() >= deadline:
                 raise NebiusCommandTimeout(
@@ -557,12 +560,20 @@ class NebiusInstanceManager:
                     logger.info("Nebius %s operation %s submitted", operation, operation_id)
                     try:
                         await self.await_operation(operation_id, args, operation)
-                    except NebiusCommandError:
-                        if notify:
+                    except NebiusCommandError as error:
+                        # Only a settled verdict may mark the mutation rejected;
+                        # a failed operation read proves nothing about the call.
+                        if getattr(error, "operation_verdict", False) and notify:
                             notify(PoolPhase.REJECTED, operation)
                         raise
+                else:
+                    # The request may have been accepted without a usable id;
+                    # never confirm an unverified async mutation.
+                    raise NebiusCommandTimeout(
+                        "Nebius async mutation returned no operation id; remote outcome needs reconciliation"
+                    )
         except NebiusCommandError as error:
-            if isinstance(error, NebiusCapacityError) and getattr(error, "operation_verdict", False):
+            if getattr(error, "operation_verdict", False):
                 if notify:
                     notify(PoolPhase.REJECTED, operation)
                 raise

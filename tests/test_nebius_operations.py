@@ -155,3 +155,57 @@ def test_operation_failed_detection():
     assert NebiusInstanceManager._operation_failed(json.loads(settled())) is False
     assert NebiusInstanceManager._operation_failed(json.loads(settled(EXHAUSTED_STATUS))) is True
     assert NebiusInstanceManager._operation_failed({"status": {"code": 0}}) is False
+
+
+def test_code8_without_capacity_evidence_is_not_capacity(monkeypatch):
+    """RESOURCE_EXHAUSTED also covers quotas; a bare "resource" is not proof."""
+    instance = manager(monkeypatch, [
+        created(),
+        settled({"code": 8, "details": [{"code": "Internal", "message": "resource exhausted"}]}),
+    ])
+
+    with pytest.raises(NebiusCommandError) as raised:
+        asyncio.run(instance.mutate_instance("start", START_ARGS))
+
+    assert not isinstance(raised.value, NebiusCapacityError)
+
+
+def test_settled_verdict_is_not_reclassified_by_transport_wording(monkeypatch):
+    """A conclusive operation verdict stays rejected even if its text says timed out."""
+    recorded = []
+    instance = manager(monkeypatch, [
+        created(),
+        settled({"code": 13, "details": [{"code": "Internal",
+                                          "message": "operation timed out internally"}]}),
+    ])
+    instance._mutation_callback = lambda phase, operation: recorded.append(phase)
+
+    with pytest.raises(NebiusCommandError) as raised:
+        asyncio.run(instance.mutate_instance("start", START_ARGS))
+
+    assert not isinstance(raised.value, NebiusCommandTimeout)
+    assert not isinstance(raised.value, NebiusCapacityError)
+    assert recorded[-1] == nebius_utils.PoolPhase.REJECTED
+
+
+def test_async_success_without_operation_id_stays_uncertain(monkeypatch):
+    """Never confirm an async mutation whose operation cannot be verified."""
+    instance = manager(monkeypatch, ["started without an id"])
+
+    with pytest.raises(NebiusCommandTimeout, match="no operation id"):
+        asyncio.run(instance.mutate_instance("start", START_ARGS))
+
+
+def test_failed_operation_read_does_not_mark_rejected(monkeypatch):
+    """A failed read proves nothing about the mutation, so keep it pending."""
+    recorded = []
+    instance = manager(monkeypatch, [
+        created(),
+        NebiusCommandError(["compute"], 1, "", "rpc error: code = Unavailable desc = transport"),
+    ])
+    instance._mutation_callback = lambda phase, operation: recorded.append(phase)
+
+    with pytest.raises(NebiusCommandTimeout):
+        asyncio.run(instance.mutate_instance("start", START_ARGS))
+
+    assert nebius_utils.PoolPhase.REJECTED not in recorded
