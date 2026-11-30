@@ -696,6 +696,15 @@ target projects. Local CLI access does not imply the queue has these grants.
 - An uncertain create/start timeout stops the round. CAB first reconciles that
   placement on the next attempt rather than risking a second allocation.
   Failed target VMs are cleaned up before advancing to another region.
+- Create/start verdicts are read from provider **operations**
+  (`--async` + `operation get`). A starved start settles after roughly six
+  minutes with `status.code: 8` / `details[].code: "NotEnoughResources"` and
+  `retry_type: "NOTHING"`; a blocking call at the 300s deadline misses it by
+  under a minute. Settled operations report `finished_at`/`status`, **not**
+  `done`. Capacity verdicts then follow the normal delete-and-advance path;
+  an operation that does not settle within `NEBIUS_OPERATION_TIMEOUT_SECONDS`
+  (default 600) stays an uncertain outcome for reconciliation. Set
+  `NEBIUS_ASYNC_OPERATIONS=0` to force blocking calls.
 - `nebius_location` in SQLite/job API responses records region, project, subnet,
   effective resource config, and the deterministic VM name **before** allocation.
   Monitoring, pause/resume, cancellation, and cleanup use that saved location

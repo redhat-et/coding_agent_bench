@@ -40,12 +40,49 @@ if not 0 < NEBIUS_MODEL_START_TIMEOUT_SECONDS < float("inf"):
 NEBIUS_ADVISORY_REFRESH_SECONDS = float(os.environ.get("NEBIUS_ADVISORY_REFRESH_SECONDS", "60"))
 if not 0 <= NEBIUS_ADVISORY_REFRESH_SECONDS < float("inf"):
     raise ValueError("NEBIUS_ADVISORY_REFRESH_SECONDS must be non-negative")
+NEBIUS_ASYNC_OPERATIONS = os.environ.get(
+    "NEBIUS_ASYNC_OPERATIONS", "1",
+).strip().lower() not in {"0", "false", "no", "off"}
+NEBIUS_OPERATION_POLL_SECONDS = float(os.environ.get("NEBIUS_OPERATION_POLL_SECONDS", "5"))
+if not 0 < NEBIUS_OPERATION_POLL_SECONDS < float("inf"):
+    raise ValueError("NEBIUS_OPERATION_POLL_SECONDS must be positive")
+# The provider settles a starved start with NotEnoughResources after ~6
+# minutes ("VM schedule timeout"), so the budget must exceed that.
+NEBIUS_OPERATION_TIMEOUT_SECONDS = float(os.environ.get("NEBIUS_OPERATION_TIMEOUT_SECONDS", "600"))
+if not 0 < NEBIUS_OPERATION_TIMEOUT_SECONDS < float("inf"):
+    raise ValueError("NEBIUS_OPERATION_TIMEOUT_SECONDS must be positive")
 NEBIUS_ADVISORY_TIMEOUT_SECONDS = float(os.environ.get("NEBIUS_ADVISORY_TIMEOUT_SECONDS", "10"))
 if not 0 < NEBIUS_ADVISORY_TIMEOUT_SECONDS < float("inf"):
     raise ValueError("NEBIUS_ADVISORY_TIMEOUT_SECONDS must be positive")
 NEBIUS_CAPACITY_ADVISORY_ORDER = os.environ.get(
     "NEBIUS_CAPACITY_ADVISORY_ORDER", "1",
 ).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _operation_rejection_is_capacity(args: list[str], status: dict) -> bool:
+    """Classify a settled operation status where quota and capacity look alike.
+
+    The live exhaustion payload is ``status.code: 8`` with
+    ``details[].code: "NotEnoughResources"`` and
+    ``details[].not_enough_resources.violations[]``. Quota, billing and
+    permission markers always win: those are not capacity waits.
+    """
+    text = json.dumps(status).lower()
+    if any(marker in text for marker in (
+        "quota", "limit exceeded", "limits exceeded", "permission", "unauthorized",
+        "billing", "balance", "invalidargument", "invalid argument",
+    )):
+        return False
+    for detail in status.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        if "notenoughresources" in str(detail.get("code", "")).lower().replace("_", ""):
+            return True
+        if detail.get("not_enough_resources"):
+            return True
+    if status.get("code") == 8:
+        return any(marker in text for marker in ("schedule timeout", "insufficient", "resource"))
+    return False
 
 
 class PoolPhase(str, Enum):
@@ -407,6 +444,89 @@ class NebiusInstanceManager:
         if self._mutation_callback:
             self._mutation_callback(PoolPhase.CONFIRMED, "observe")
 
+    @staticmethod
+    def _parse_operation_id(stdout: str) -> str | None:
+        """Extract an operation id from an ``--async`` CLI response.
+
+        The CLI prints bare ids such as ``computeoperation-e00abc``; keeping the
+        full prefix matters because the API rejects the ``operation-`` suffix.
+        """
+        text = (stdout or "").strip()
+        if not text:
+            return None
+        try:
+            document = json.loads(text)
+        except ValueError:
+            document = None
+        if isinstance(document, dict):
+            for path in (("metadata", "id"), ("id",), ("operation_id",), ("operationId",)):
+                value = document
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                if isinstance(value, str) and value:
+                    return value
+            return None
+        match = re.search(r"\b((?:compute)?operation-[a-z0-9]+)\b", text, re.IGNORECASE)
+        return match.group(1) if match else None
+
+    async def get_operation(self, operation_id: str) -> dict:
+        """Read one provider operation, including its settled verdict."""
+        stdout = await self.exec(
+            ["compute", "instance", "operation", "get", operation_id, "--format", "json"],
+        )
+        document = json.loads(stdout)
+        if not isinstance(document, dict):
+            raise ValueError("Nebius operation response is not an object")
+        return document
+
+    @staticmethod
+    def _operation_settled(document: dict) -> bool:
+        """A settled operation reports finished_at or a status block, not done."""
+        return bool(document.get("finished_at")) or document.get("done") is True or \
+            bool(document.get("status"))
+
+    @staticmethod
+    def _operation_failed(document: dict) -> bool:
+        """True only when the settled operation carries an error status."""
+        status = document.get("status") or {}
+        if not status:
+            return False
+        code = status.get("code")
+        if code in (0, None):
+            return bool(status.get("details"))
+        return True
+
+    async def await_operation(self, operation_id: str, args: list[str], operation: str) -> dict:
+        """Poll a create/start operation until it settles or the budget expires.
+
+        A blocked CLI call never returns a starved allocation's reason: it waits
+        until the client deadline and the verdict is lost. The operation record
+        carries it, but only after the provider's own schedule timeout (~6 min),
+        and completion is signalled by ``finished_at``/``status`` rather than
+        ``done``.
+        """
+        deadline = time.monotonic() + NEBIUS_OPERATION_TIMEOUT_SECONDS
+        while True:
+            document = await self.get_operation(operation_id)
+            if self._operation_settled(document):
+                if self._operation_failed(document):
+                    status = document.get("status") or {}
+                    detail = json.dumps(status)
+                    if _operation_rejection_is_capacity(args, status):
+                        error = NebiusCapacityError(args, 1, detail, "")
+                        # A settled operation is a conclusive provider verdict,
+                        # unlike a signal/transport failure of the CLI itself.
+                        error.operation_verdict = True
+                        raise error
+                    raise NebiusCommandError(args, 1, detail, "")
+                return document
+            if time.monotonic() >= deadline:
+                raise NebiusCommandTimeout(
+                    f"Nebius {operation} operation {operation_id} did not settle within "
+                    f"{NEBIUS_OPERATION_TIMEOUT_SECONDS:g}s; remote outcome needs reconciliation"
+                )
+            await asyncio.sleep(NEBIUS_OPERATION_POLL_SECONDS)
+
     async def mutate_instance(self, operation: str, args: list[str]):
         """Explicitly journal create/start/stop/delete before invoking the CLI.
 
@@ -418,9 +538,34 @@ class NebiusInstanceManager:
         notify = self._mutation_callback
         if notify:
             notify(PoolPhase.REQUEST_PENDING, operation)
+        async_mode = NEBIUS_ASYNC_OPERATIONS and operation in ("create", "start")
         try:
-            result = await self.exec(args)
+            try:
+                result = await self.exec([*args, "--async"] if async_mode else args)
+            except NebiusCommandError as error:
+                text = (error.stdout + "\n" + error.stderr).lower()
+                if async_mode and "unknown flag" in text:
+                    # Older CLI without --async: fall back to blocking mode.
+                    logger.warning("Nebius CLI does not support --async; using blocking mode")
+                    async_mode = False
+                    result = await self.exec(args)
+                else:
+                    raise
+            if async_mode:
+                operation_id = self._parse_operation_id(result)
+                if operation_id:
+                    logger.info("Nebius %s operation %s submitted", operation, operation_id)
+                    try:
+                        await self.await_operation(operation_id, args, operation)
+                    except NebiusCommandError:
+                        if notify:
+                            notify(PoolPhase.REJECTED, operation)
+                        raise
         except NebiusCommandError as error:
+            if isinstance(error, NebiusCapacityError) and getattr(error, "operation_verdict", False):
+                if notify:
+                    notify(PoolPhase.REJECTED, operation)
+                raise
             text = (error.stdout + "\n" + error.stderr).lower()
             if error.returncode < 0 or not text.strip():
                 # The process may have sent the request before being killed or
