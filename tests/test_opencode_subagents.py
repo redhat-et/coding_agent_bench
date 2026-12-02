@@ -41,6 +41,12 @@ EXAMPLE_PROVIDER = Path("examples/opencode/reviewer-provider.json")
 EXAMPLE_POLICY = Path("examples/opencode/reviewer-escalation-policy.md")
 
 
+def _opencode_config(result):
+    """OpenCode config is JSON text on the agent kwargs (Harbor contract)."""
+    value = result.agent_kwargs["opencode_config"]
+    return json.loads(value) if isinstance(value, str) else value
+
+
 def plain_cli_output(output: str) -> str:
     """Normalize terminal styling and wrapping for semantic assertions."""
     return " ".join(click.unstyle(output).split())
@@ -189,7 +195,7 @@ def test_multiple_subagents_preserve_models_and_instructions(tmp_path, monkeypat
         subagents=[first, second],
         subagent_policy=EXAMPLE_POLICY,
     )
-    config = result.agent_kwargs["opencode_config"]
+    config = _opencode_config(result)
     metadata = result.agent_kwargs["subagent_metadata"]
 
     assert config["agent"]["reviewer"]["model"] == "vllm/primary-model"
@@ -521,10 +527,15 @@ def test_subagents_are_absent_by_default(monkeypatch):
     )
 
     assert "--extra-instruction-path" not in command
-    assert not any(
-        argument.startswith("opencode_config=")
-        for argument in command
+    # OpenCode always receives its provider config, but no subagent graph.
+    opencode_argument = next(
+        value
+        for flag, value in zip(command, command[1:])
+        if flag == "--ak" and value.startswith("opencode_config=")
     )
+    opencode = json.loads(opencode_argument.split("=", 1)[1])
+    assert "agent" not in opencode
+    assert set(opencode["provider"]) == {"vllm"}
 
 
 def test_cli_rejects_subagents_for_other_harnesses(tmp_path):
@@ -653,7 +664,8 @@ def test_openrouter_credentials_are_not_embedded_in_opencode_metadata(monkeypatc
 
     result = OpenCodeAgentConfig().configure(
         model_name="primary-model",
-        server_url="openrouter",
+        server_url="https://openrouter.ai/api",
+        api_key="primary-key",
         subagents=[EXAMPLE_SUBAGENT],
         subagent_providers=[EXAMPLE_PROVIDER],
         subagent_policy=EXAMPLE_POLICY,
@@ -662,7 +674,7 @@ def test_openrouter_credentials_are_not_embedded_in_opencode_metadata(monkeypatc
         agent="opencode",
         dataset="example/dataset",
         model_name="primary-model",
-        server_url="openrouter",
+        server_url="https://openrouter.ai/api",
         environment="docker",
         subagents=[EXAMPLE_SUBAGENT],
         subagent_providers=[EXAMPLE_PROVIDER],
@@ -672,9 +684,13 @@ def test_openrouter_credentials_are_not_embedded_in_opencode_metadata(monkeypatc
         value for flag, value in zip(command, command[1:]) if flag == "--ak"
     ]
 
-    assert result.agent_kwargs["opencode_config"]["provider"]["vllm"]["options"][
-        "apiKey"
-    ] == "{env:OPENROUTER_API_KEY}"
+    config = _opencode_config(result)
+    assert config["provider"]["vllm"]["options"]["apiKey"] == (
+        "{env:CAB_MODEL_API_KEY}"
+    )
+    assert config["provider"]["openrouter"]["options"]["apiKey"] == (
+        "{env:OPENROUTER_API_KEY}"
+    )
     assert fake_key not in json.dumps(result.agent_kwargs)
     assert fake_key not in json.dumps(result.agent_env)
     assert fake_key not in result.agent_env["OPENCODE_CONFIG_CONTENT"]

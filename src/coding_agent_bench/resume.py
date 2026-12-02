@@ -8,11 +8,13 @@ from pathlib import Path
 import shlex
 from urllib.parse import urlsplit
 
+from coding_agent_bench.providers import MODEL_API_KEY_ENV
 from coding_agent_bench.subagents import (
     ALLOWED_PROVIDER_API_KEY_ENVS,
+    PROVIDER_POLICY_SHA256_ENV,
     provider_policy_from_config,
+    provider_policy_sha256,
     required_provider_envs_for_config,
-    validate_persisted_provider_policy,
     validate_primary_credential_binding,
 )
 
@@ -121,6 +123,43 @@ def _agents(config: dict):
     yield from config.get("agents") or []
 
 
+def _opencode_mapping(value) -> dict | None:
+    """Return an OpenCode config object, decoding Harbor's JSON string form."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return decoded if isinstance(decoded, dict) else None
+    return None
+
+
+def _opencode_primary_provider_id(opencode: dict) -> str:
+    """Read the active primary provider id from a restored OpenCode config."""
+    model = opencode.get("model")
+    if isinstance(model, str) and "/" in model:
+        return model.split("/", 1)[0]
+    providers = opencode.get("provider")
+    if isinstance(providers, dict) and "openai" in providers and "vllm" not in providers:
+        return "openai"
+    return "vllm"
+
+
+def _rewrite_opencode_endpoint(opencode: dict, api_base: str) -> bool:
+    """Retarget only the active primary provider's baseURL in place."""
+    provider_id = _opencode_primary_provider_id(opencode)
+    provider = (opencode.get("provider") or {}).get(provider_id)
+    if not isinstance(provider, dict):
+        return False
+    options = provider.setdefault("options", {})
+    if not isinstance(options, dict):
+        return False
+    options["baseURL"] = api_base
+    return True
+
+
 def _update_agent_endpoint(agent: dict, server_url: str) -> None:
     env = agent.get("env") or {}
     base = server_url.rstrip("/")
@@ -128,17 +167,19 @@ def _update_agent_endpoint(agent: dict, server_url: str) -> None:
     for key in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "HOSTED_VLLM_API_BASE"):
         if key in env:
             env[key] = base if key == "ANTHROPIC_BASE_URL" else api_base
-    if env.get("OPENCODE_CONFIG_CONTENT"):
-        opencode = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-        provider = opencode.get("provider", {}).get("vllm")
-        if provider is not None:
-            provider.setdefault("options", {})["baseURL"] = api_base
+    env_config = env.get("OPENCODE_CONFIG_CONTENT")
+    if env_config:
+        opencode = _opencode_mapping(env_config)
+        if opencode is not None and _rewrite_opencode_endpoint(opencode, api_base):
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode)
-    opencode_config = (agent.get("kwargs") or {}).get("opencode_config")
+    kwargs = agent.get("kwargs") or {}
+    opencode_config = kwargs.get("opencode_config")
     if opencode_config is not None:
-        provider = opencode_config.get("provider", {}).get("vllm")
-        if provider is not None:
-            provider.setdefault("options", {})["baseURL"] = api_base
+        opencode = _opencode_mapping(opencode_config)
+        if opencode is not None and _rewrite_opencode_endpoint(opencode, api_base):
+            kwargs["opencode_config"] = (
+                json.dumps(opencode) if isinstance(opencode_config, str) else opencode
+            )
 
 
 def _agent_mapping(agent: dict, key: str) -> dict:
@@ -215,36 +256,43 @@ def verify_policy_hashes(job_dir: Path) -> None:
         )
 
 
+def _iter_opencode_configs(config: dict):
+    """Yield each restored OpenCode config carrier as a decoded mapping."""
+    for document in _config_documents(config):
+        for agent in _agents(document):
+            if not isinstance(agent, dict):
+                raise ValueError("Harbor agent entries must be objects")
+            raw_configs = (
+                _agent_mapping(agent, "kwargs").get("opencode_config"),
+                _agent_mapping(agent, "env").get("OPENCODE_CONFIG_CONTENT"),
+            )
+            for raw in raw_configs:
+                if raw is None:
+                    continue
+                opencode = _opencode_mapping(raw)
+                if opencode is None:
+                    raise ValueError(
+                        "Restored OpenCode configuration is not valid JSON"
+                    )
+                yield opencode
+
+
 def verify_credential_envs(job_dir: Path) -> None:
     """Require every credential named by the restored config to be available.
 
-    Values are never read or printed. This catches legacy jobs whose provider
-    credentials were not persisted/injected, before Harbor starts the agent.
+    Values are never read or printed. The request-scoped primary credential
+    ``CAB_MODEL_API_KEY`` is recognized separately from operator reviewer
+    credentials. This catches legacy jobs whose provider credentials were not
+    persisted/injected, before Harbor starts the agent.
     """
     config = json.loads((job_dir / "config.json").read_text())
     if not isinstance(config, dict):
         raise ValueError("Harbor config.json must be an object")
     required: set[str] = set()
-    for document in _config_documents(config):
-        for agent in _agents(document):
-            if not isinstance(agent, dict):
-                raise ValueError("Harbor agent entries must be objects")
-            opencode_config = _agent_mapping(agent, "kwargs").get(
-                "opencode_config"
-            )
-            if opencode_config is not None:
-                required.update(
-                    required_provider_envs_for_config(opencode_config)
-                )
-            env_config = _agent_mapping(agent, "env").get(
-                "OPENCODE_CONFIG_CONTENT"
-            )
-            if env_config is not None:
-                required.update(
-                    required_provider_envs_for_config(env_config)
-                )
+    for opencode in _iter_opencode_configs(config):
+        required.update(required_provider_envs_for_config(opencode))
     for variable in sorted(required):
-        if variable not in ALLOWED_PROVIDER_API_KEY_ENVS:
+        if variable != MODEL_API_KEY_ENV and variable not in ALLOWED_PROVIDER_API_KEY_ENVS:
             raise ValueError(
                 f"Provider credential {variable} is not authorized"
             )
@@ -256,35 +304,57 @@ def verify_credential_envs(job_dir: Path) -> None:
 
 
 def verify_provider_policy(job_dir: Path) -> None:
-    """Reauthorize the restored provider graph against current operator policy.
+    """Bind the restored provider graph to the originally authorized digest.
 
-    The compact policy is derived from the artifact itself, so a config whose
-    provider host, npm package, or credential references drift from the
-    authorized policy fails before Harbor starts.
+    The queue validates the current operator policy before the pod starts; the
+    pod only receives the per-job authorization digest, never the global
+    allowlists. A restored config whose reviewer provider graph differs from the
+    digest authorized at submission fails closed.
     """
     config = json.loads((job_dir / "config.json").read_text())
     if not isinstance(config, dict):
         raise ValueError("Harbor config.json must be an object")
-    for document in _config_documents(config):
-        for agent in _agents(document):
-            if not isinstance(agent, dict):
-                raise ValueError("Harbor agent entries must be objects")
-            opencode_config = _agent_mapping(agent, "kwargs").get(
-                "opencode_config"
+    expected = os.environ.get(PROVIDER_POLICY_SHA256_ENV)
+    observed: set[str] = set()
+    for opencode in _iter_opencode_configs(config):
+        provider_id = _opencode_primary_provider_id(opencode)
+        validate_primary_credential_binding(
+            opencode, primary_provider_id=provider_id
+        )
+        policy = provider_policy_from_config(
+            opencode, primary_provider_id=provider_id
+        )
+        if policy:
+            observed.add(provider_policy_sha256(policy))
+    if expected:
+        # Every restored carrier that declares a reviewer graph must match the
+        # single digest authorized at submission.
+        if observed != {expected}:
+            raise ValueError(
+                "Restored provider configuration does not match the digest "
+                "authorized for this job"
             )
-            if opencode_config is not None:
-                validate_primary_credential_binding(opencode_config)
-                validate_persisted_provider_policy(
-                    provider_policy_from_config(opencode_config)
-                )
-            env_config = _agent_mapping(agent, "env").get(
-                "OPENCODE_CONFIG_CONTENT"
-            )
-            if env_config is not None:
-                validate_primary_credential_binding(env_config)
-                validate_persisted_provider_policy(
-                    provider_policy_from_config(env_config)
-                )
+    elif observed:
+        raise ValueError(
+            "Restored provider configuration has no recorded authorization "
+            "digest; resubmit the job"
+        )
+
+
+def _update_claude_auth(agent: dict) -> None:
+    """Use the resume pod's fresh key instead of saved/redacted Claude auth."""
+    if agent.get("name") == "openclaw" and os.environ.get(MODEL_API_KEY_ENV):
+        agent.setdefault("env", {})["OPENAI_API_KEY"] = "${" + MODEL_API_KEY_ENV + "}"
+        return
+    if agent.get("name") != "claude-code" or not os.environ.get(MODEL_API_KEY_ENV):
+        return
+    env = agent.setdefault("env", {})
+    key_ref = "${" + MODEL_API_KEY_ENV + "}"
+    if "ANTHROPIC_AUTH_TOKEN" in env:
+        env["ANTHROPIC_API_KEY"] = ""
+        env["ANTHROPIC_AUTH_TOKEN"] = key_ref
+    else:
+        env["ANTHROPIC_API_KEY"] = key_ref
 
 
 def _restore_agent_mounts(config: dict, server_url: str) -> None:
@@ -307,6 +377,7 @@ def update_endpoint(job_dir: Path, server_url: str) -> None:
         before = json.dumps(document)
         for config in _config_documents(document):
             for agent in _agents(config):
+                _update_claude_auth(agent)
                 _update_agent_endpoint(agent, server_url)
         if json.dumps(document) != before:
             _write_metadata(path, document)

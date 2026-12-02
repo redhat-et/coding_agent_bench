@@ -1,6 +1,7 @@
 """Queue/API provider endpoint and credential-host policy tests."""
 
 import asyncio
+import json
 import socket
 
 import pytest
@@ -254,7 +255,7 @@ Review.
     assert "may only be sent to openrouter.ai" in exc_info.value.detail
 
 
-def test_create_job_allows_bound_provider_credential(
+def test_create_job_rejects_bound_operator_reviewer_credential(
     queue, public_dns, monkeypatch
 ):
     monkeypatch.setenv("CAB_TRUSTED_PRIMARY_HOSTS", "model.example.com")
@@ -277,7 +278,39 @@ Review.
         subagent_providers=[provider("https://openrouter.ai/api/v1")],
     )
 
+    # Even a correctly host-bound operator credential is rejected: it cannot be
+    # injected into an untrusted task container.
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(api.create_job(request))
+
+    assert exc_info.value.status_code == 400
+    assert "Operator-managed reviewer credentials" in exc_info.value.detail
+    assert len(api._job_queue) == 0
+
+
+def test_create_job_allows_credential_free_provider(queue, public_dns):
+    request = api.CreateJobRequest(
+        job_name="credential-free-provider",
+        agent="opencode",
+        dataset="example/dataset",
+        model_name="primary-model",
+        server_url="https://model.example.com",
+        subagents=[
+            """---
+name: reviewer
+description: Review code
+mode: subagent
+model: reviewer/strong-model
+---
+Review.
+"""
+        ],
+        subagent_providers=[provider(api_key=None)],
+    )
+
     response = asyncio.run(api.create_job(request))
 
     assert response.job_id
     assert len(api._job_queue) == 1
+    row = api.job_store.get(response.job_id)
+    assert json.loads(row["provider_envs"]) == []

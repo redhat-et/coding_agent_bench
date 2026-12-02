@@ -16,14 +16,20 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
+from coding_agent_bench.providers import MODEL_API_KEY_ENV, is_openrouter
+
 
 SUBAGENT_INLINE_PREFIX = "opencode-subagent:"
 SUBAGENT_POLICY_INLINE_PREFIX = "opencode-subagent-policy:"
 SUBAGENT_PROVIDER_INLINE_PREFIX = "opencode-subagent-provider:"
 SUBAGENT_POLICY_FILENAME = "subagent-policy.md"
+# Non-secret per-job authorization binding forwarded to the task pod. It lets
+# the pod prove the restored provider graph matches what was authorized without
+# exposing the operator's global policy allowlists.
+PROVIDER_POLICY_SHA256_ENV = "CAB_PROVIDER_POLICY_SHA256"
 MAX_SUBAGENT_PAYLOAD_BYTES = 1024 * 1024
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_MODEL_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.:-]+)+$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.:@-]+)+$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]+(?:/[A-Za-z0-9_.:@-]+)*$")
 _ENV_VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _ENV_INTERPOLATION_RE = re.compile(rf"^\{{env:({_ENV_VAR_NAME})\}}$")
@@ -301,7 +307,7 @@ def is_trusted_primary_endpoint(server_url: str | None) -> bool:
     """
     if not isinstance(server_url, str) or not server_url.strip():
         return False
-    if server_url == "openrouter":
+    if is_openrouter(server_url):
         return True
     if server_url.lower().startswith("nebius-"):
         return True
@@ -727,14 +733,17 @@ def _parse_provider_document(markdown: str) -> dict[str, Any]:
 def validate_subagent_provider_document(
     document: dict[str, Any],
     *,
+    primary_provider_id: str = "vllm",
     strict: bool = False,
     allowed_hosts: tuple[tuple[str, int | None], ...] | None = None,
     resolve_dns: bool = True,
 ) -> list[SubagentProviderDefinition]:
     """Validate an OpenCode provider mapping without embedding credentials.
 
-    ``strict`` enforces queue/API endpoint and credential-host policy; the
-    document is deep-copied so caller-owned request data is never mutated.
+    ``primary_provider_id`` is the active primary provider id; it is reserved
+    so a reviewer provider cannot overwrite the primary endpoint. ``strict``
+    enforces queue/API endpoint and credential-host policy; the document is
+    deep-copied so caller-owned request data is never mutated.
     """
     document = copy.deepcopy(document)
     definitions: list[SubagentProviderDefinition] = []
@@ -750,8 +759,11 @@ def validate_subagent_provider_document(
                 "OpenCode provider names may contain only letters, numbers, "
                 "underscores, and hyphens"
             )
-        if name == "vllm":
-            raise ValueError("OpenCode provider 'vllm' is reserved for the primary model")
+        if name == primary_provider_id:
+            raise ValueError(
+                f"OpenCode provider {primary_provider_id!r} is reserved for the "
+                "primary model"
+            )
         if not isinstance(config, dict):
             raise ValueError(f"OpenCode provider {name!r} must be a mapping")
         if not isinstance(config.get("npm"), str) or not config["npm"].strip():
@@ -774,6 +786,12 @@ def validate_subagent_provider_document(
                 normalized = options["baseURL"].rstrip("/") + "/v1"
             options["baseURL"] = normalized
         required_envs = _required_provider_envs(options)
+        if MODEL_API_KEY_ENV in required_envs:
+            raise ValueError(
+                f"OpenCode provider {name!r} may not reference the primary "
+                f"credential {MODEL_API_KEY_ENV}; reviewer providers must be "
+                "credential-free or use an operator-managed credential"
+            )
         if strict:
             host = _effective_provider_host(name, options)
             if options.get("baseURL") is None:
@@ -837,8 +855,15 @@ def validate_subagent_configuration(
     definitions: list[SubagentDefinition],
     providers: list[SubagentProviderDefinition],
     primary_model_name: str,
+    *,
+    primary_provider_id: str = "vllm",
 ) -> None:
-    """Validate the complete OpenCode agent/provider/model graph."""
+    """Validate the complete OpenCode agent/provider/model graph.
+
+    ``primary_provider_id`` identifies the active primary provider so a
+    subagent referencing the primary model is accepted for native OpenAI as
+    well as vLLM.
+    """
     if not definitions:
         if providers:
             raise ValueError("OpenCode subagent providers require a subagent")
@@ -852,10 +877,15 @@ def validate_subagent_configuration(
         if definition.model is not None
     }
     configured_providers = {provider.name for provider in providers}
-    if referenced_providers - {"vllm"} - configured_providers:
+    primary_providers = {primary_provider_id}
+    if referenced_providers - primary_providers - configured_providers:
         raise ValueError(
             "OpenCode subagent model providers are not configured: "
-            + ", ".join(sorted(referenced_providers - {"vllm"} - configured_providers))
+            + ", ".join(
+                sorted(
+                    referenced_providers - primary_providers - configured_providers
+                )
+            )
         )
     if configured_providers - referenced_providers:
         raise ValueError(
@@ -868,7 +898,7 @@ def validate_subagent_configuration(
         if definition.model is None:
             continue
         provider_name, model_id = definition.model.split("/", 1)
-        if provider_name == "vllm":
+        if provider_name == primary_provider_id:
             if model_id != primary_model_name:
                 raise ValueError(
                     f"OpenCode primary provider does not define subagent model "
@@ -887,6 +917,7 @@ def validate_subagent_configuration(
 def load_subagent_providers(
     sources: list[str | Path | dict[str, Any]] | None,
     *,
+    primary_provider_id: str = "vllm",
     strict: bool = False,
     allowed_hosts: tuple[tuple[str, int | None], ...] | None = None,
     resolve_dns: bool = True,
@@ -905,6 +936,7 @@ def load_subagent_providers(
                 )
             document_definitions = validate_subagent_provider_document(
                 source,
+                primary_provider_id=primary_provider_id,
                 strict=strict,
                 allowed_hosts=allowed_hosts,
                 resolve_dns=resolve_dns,
@@ -916,6 +948,7 @@ def load_subagent_providers(
             try:
                 document_definitions = validate_subagent_provider_document(
                     _parse_provider_document(document),
+                    primary_provider_id=primary_provider_id,
                     strict=strict,
                     allowed_hosts=allowed_hosts,
                     resolve_dns=resolve_dns,
@@ -952,6 +985,7 @@ def load_subagent_providers(
 def validate_subagent_provider_policy(
     sources: list[str | Path | dict[str, Any]] | None,
     *,
+    primary_provider_id: str = "vllm",
     resolve_dns: bool = True,
 ) -> list[SubagentProviderDefinition]:
     """Enforce queue/API endpoint, npm, and credential-host policy.
@@ -961,12 +995,22 @@ def validate_subagent_provider_policy(
     is skipped for resume-time reauthorization.
     """
     return load_subagent_providers(
-        sources, strict=True, resolve_dns=resolve_dns
+        sources,
+        primary_provider_id=primary_provider_id,
+        strict=True,
+        resolve_dns=resolve_dns,
     )
 
 
-def validate_primary_credential_binding(opencode_config: Any) -> None:
-    """Bind any credential on the primary ``vllm`` provider to its host."""
+def validate_primary_credential_binding(
+    opencode_config: Any, *, primary_provider_id: str = "vllm"
+) -> None:
+    """Bind any operator credential on the active primary provider to its host.
+
+    The request-scoped ``CAB_MODEL_API_KEY`` is intentionally exempt: it is
+    bound to the submitted primary endpoint by the request, not by the
+    reviewer credential-host policy.
+    """
     if isinstance(opencode_config, str):
         try:
             opencode_config = json.loads(opencode_config)
@@ -977,13 +1021,13 @@ def validate_primary_credential_binding(opencode_config: Any) -> None:
     providers = opencode_config.get("provider") or {}
     if not isinstance(providers, dict):
         raise ValueError("OpenCode providers must be a mapping")
-    primary = providers.get("vllm")
+    primary = providers.get(primary_provider_id)
     if not isinstance(primary, dict):
         return
     options = primary.get("options") or {}
     if not isinstance(options, dict):
         raise ValueError("OpenCode primary provider options must be a mapping")
-    required = _required_provider_envs(options)
+    required = _required_provider_envs(options) - {MODEL_API_KEY_ENV}
     if not required:
         return
     endpoint = options.get("baseURL")
@@ -993,14 +1037,17 @@ def validate_primary_credential_binding(opencode_config: Any) -> None:
         )
     parsed = validate_provider_endpoint(endpoint)
     host = parsed.hostname.rstrip(".").lower()
-    _validate_credential_hosts("vllm", required, host)
+    _validate_credential_hosts(primary_provider_id, required, host)
 
 
-def provider_policy_from_config(opencode_config: Any) -> list[dict[str, Any]]:
+def provider_policy_from_config(
+    opencode_config: Any, *, primary_provider_id: str = "vllm"
+) -> list[dict[str, Any]]:
     """Derive authorization metadata from a restored OpenCode config.
 
-    The primary ``vllm`` provider is skipped; it is governed by the primary
-    endpoint policy. Only non-secret fields are included.
+    The active primary provider is skipped; it is governed by the primary
+    endpoint policy. Only non-secret fields are included and entries are
+    sorted so the canonical digest is stable.
     """
     if isinstance(opencode_config, str):
         try:
@@ -1014,7 +1061,7 @@ def provider_policy_from_config(opencode_config: Any) -> list[dict[str, Any]]:
         raise ValueError("OpenCode providers must be a mapping")
     policy: list[dict[str, Any]] = []
     for name, config in providers.items():
-        if name == "vllm":
+        if name == primary_provider_id:
             continue
         if not isinstance(config, dict):
             raise ValueError(f"OpenCode provider {name!r} must be a mapping")
@@ -1043,6 +1090,7 @@ def provider_policy_from_config(opencode_config: Any) -> list[dict[str, Any]]:
                 "credential_envs": sorted(_required_provider_envs(options)),
             }
         )
+    policy.sort(key=lambda entry: entry["name"])
     return policy
 
 
@@ -1054,7 +1102,7 @@ def build_provider_policy(
 
 
 def validate_persisted_provider_policy(
-    policy: Any,
+    policy: Any, *, primary_provider_id: str = "vllm"
 ) -> frozenset[str]:
     """Reauthorize a persisted policy record against current operator settings.
 
@@ -1078,8 +1126,10 @@ def validate_persisted_provider_policy(
         credential_envs = entry.get("credential_envs", [])
         if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
             raise ValueError("Stored provider policy contains an invalid provider name")
-        if name == "vllm":
-            raise ValueError("Stored provider policy may not redefine 'vllm'")
+        if name == primary_provider_id:
+            raise ValueError(
+                f"Stored provider policy may not redefine {primary_provider_id!r}"
+            )
         if not isinstance(npm, str) or not npm.strip():
             raise ValueError("Stored provider policy contains an invalid npm package")
         _validate_provider_npm_package(name, npm)
@@ -1110,12 +1160,36 @@ def validate_persisted_provider_policy(
         else:
             _validate_static_endpoint_policy_parts(host, scheme)
         for variable in credential_envs:
+            if variable == MODEL_API_KEY_ENV:
+                raise ValueError(
+                    "Stored provider policy may not treat the primary credential "
+                    f"{MODEL_API_KEY_ENV} as a reviewer credential"
+                )
             _checked_provider_env(None, variable)
             _validate_credential_hosts(
                 name, frozenset({variable}), host
             )
             required.add(variable)
     return frozenset(required)
+
+
+def canonical_provider_policy(policy: Any) -> list[dict[str, Any]]:
+    """Return a stable canonical form of a persisted provider policy."""
+    if policy is None:
+        return []
+    if not isinstance(policy, list):
+        raise ValueError("Stored provider policy must be a list")
+    return sorted(
+        (dict(entry) for entry in policy if isinstance(entry, dict)),
+        key=lambda entry: str(entry.get("name")),
+    )
+
+
+def provider_policy_sha256(policy: Any) -> str:
+    """Return the canonical SHA-256 digest of a provider policy record."""
+    canonical = canonical_provider_policy(policy)
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def subagents_to_opencode_config(definitions: list[SubagentDefinition]) -> dict[str, Any]:

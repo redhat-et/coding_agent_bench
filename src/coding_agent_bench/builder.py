@@ -7,6 +7,7 @@ import os
 import tempfile
 
 from coding_agent_bench.agents import get_agent_config
+from coding_agent_bench.providers import MODEL_API_KEY_ENV, primary_provider_id
 from coding_agent_bench.subagents import (
     SUBAGENT_POLICY_FILENAME,
     SUBAGENT_POLICY_INLINE_PREFIX,
@@ -237,6 +238,7 @@ class HarborCommandBuilder:
         subagent_policy: str | Path | None = None,
         subagent_providers: list[str | Path | dict] | None = None,
         extra_harbor_args: list[str] = None,
+        api_key: str | None = None,
         **kwargs,
     ) -> tuple[list[str], Path]:
         """
@@ -264,7 +266,11 @@ class HarborCommandBuilder:
             model_max_len = model_config.model_max_len if model_config else 262000
 
         agent_config = get_agent_config(agent)
-        provider_definitions = load_subagent_providers(subagent_providers)
+        api_key = api_key or os.environ.get(MODEL_API_KEY_ENV)
+        provider_definitions = load_subagent_providers(
+            subagent_providers,
+            primary_provider_id=primary_provider_id(server_url),
+        )
         extra_allowed_hosts = list(
             dict.fromkeys(
                 host
@@ -281,8 +287,19 @@ class HarborCommandBuilder:
             subagents=subagents,
             subagent_policy=subagent_policy,
             subagent_providers=subagent_providers,
+            api_key=api_key,
             **kwargs,
         )
+        if api_key:
+            # Keep the request-scoped credential resolvable by agents that use
+            # config-time environment substitution, such as OpenCode. The
+            # template (rather than the raw value) keeps the key out of the
+            # persisted command and process argv; Harbor resolves it from the
+            # process environment at agent creation.
+            result.agent_env = {
+                **(result.agent_env or {}),
+                MODEL_API_KEY_ENV: "${" + MODEL_API_KEY_ENV + "}",
+            }
 
         created_policy = False
         if subagent_policy is None:

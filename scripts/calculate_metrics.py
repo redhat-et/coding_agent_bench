@@ -595,7 +595,11 @@ def create_job_report(job_dirs: list[Path], metrics: Metrics, num_gpus: int = No
     num_tasks = result_dict["n_total_trials"]
     environment = config_dict["environment"]["type"]
     agent_config = config_dict["agents"][0]
-    model = (agent_config.get("model_name") or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL") or "<TODO>").replace("vllm/", "")
+    model = _split_provider_model(
+        agent_config.get("model_name")
+        or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL")
+        or "<TODO>"
+    )[1]
     harness = agent_config["name"]
     job_name = ", ".join(c["job_name"] for c in run_configs)
     subagent_section = _subagent_report_section(agent_config, n_runs)
@@ -757,12 +761,31 @@ def _subagent_report_section(agent_config: dict, n_runs: int = 1) -> str:
     return "\n".join(lines)
 
 
+def _split_provider_model(raw_model: str) -> tuple[str, str]:
+    """Split an OpenCode model reference into (primary provider id, model)."""
+    for provider_id in ("vllm", "openai"):
+        prefix = provider_id + "/"
+        if raw_model.startswith(prefix):
+            return provider_id, raw_model[len(prefix):]
+    # Non-OpenCode agents store an unprefixed model; keep the default identity.
+    return "vllm", raw_model
+
+
 def run_identity(job_dir: Path) -> tuple:
-    """Identity of a run for averaging compatibility."""
+    """Identity of a run for averaging compatibility.
+
+    The active primary provider id is part of the identity so native OpenAI and
+    vLLM runs for the same model name are not silently averaged. Endpoint-only
+    changes within a provider still compare equal (CR-2).
+    """
     config = json.loads((job_dir / "config.json").read_text())
     agent_config = config["agents"][0]
     dataset = config["datasets"][0].get("name") or config["datasets"][0].get("path")
-    model = (agent_config.get("model_name") or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL") or "").replace("vllm/", "")
+    provider_id, model = _split_provider_model(
+        agent_config.get("model_name")
+        or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL")
+        or ""
+    )
     harness = agent_config["name"]
     kwargs = agent_config.get("kwargs") or {}
     metadata = kwargs.get("subagent_metadata")
@@ -796,7 +819,7 @@ def run_identity(job_dir: Path) -> tuple:
             sort_keys=True,
             separators=(",", ":"),
         )
-    return (dataset, model, harness, subagent_identity)
+    return (dataset, provider_id, model, harness, subagent_identity)
 
 def main():
     args = parse_args()

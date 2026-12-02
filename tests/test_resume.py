@@ -175,6 +175,85 @@ def test_endpoint_update_without_subagents_updates_embedded_config(tmp_path):
     )
 
 
+def test_endpoint_update_rewrites_native_openai_primary_in_both_carriers(tmp_path):
+    old_url = "https://api.openai.com/v1"
+    reviewer_url = "https://reviewer.example.com/v1"
+    config_content = json.dumps(
+        {
+            "model": "openai/gpt-5",
+            "provider": {
+                "openai": {"options": {"baseURL": old_url}},
+                "reviewer": {"options": {"baseURL": reviewer_url}},
+            },
+        }
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "agents": [
+                    {
+                        "name": "opencode",
+                        "env": {"OPENCODE_CONFIG_CONTENT": config_content},
+                        # Harbor stores the agent kwarg as JSON text.
+                        "kwargs": {"opencode_config": config_content},
+                    }
+                ],
+                "environment": {"type": "docker"},
+            }
+        )
+    )
+
+    update_endpoint(tmp_path, "https://new-primary.example.com")
+
+    updated = json.loads((tmp_path / "config.json").read_text())
+    env_config = json.loads(
+        updated["agents"][0]["env"]["OPENCODE_CONFIG_CONTENT"]
+    )
+    kwargs_config = json.loads(updated["agents"][0]["kwargs"]["opencode_config"])
+
+    assert env_config["provider"]["openai"]["options"]["baseURL"] == (
+        "https://new-primary.example.com/v1"
+    )
+    assert kwargs_config["provider"]["openai"]["options"]["baseURL"] == (
+        "https://new-primary.example.com/v1"
+    )
+    # Reviewer endpoints are never retargeted by a primary endpoint change.
+    assert env_config["provider"]["reviewer"]["options"]["baseURL"] == reviewer_url
+    assert kwargs_config["provider"]["reviewer"]["options"]["baseURL"] == reviewer_url
+
+
+@pytest.mark.parametrize("auth_env", [
+    {"ANTHROPIC_API_KEY": "redacted"},
+    {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "redacted"},
+])
+def test_resume_restores_claude_auth_from_fresh_model_key(tmp_path, monkeypatch, auth_env):
+    monkeypatch.setenv("CAB_MODEL_API_KEY", "fresh-key")
+    config = {"agents": [{"name": "claude-code", "env": auth_env}]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    update_endpoint(tmp_path, "https://model.example.com")
+
+    restored = json.loads((tmp_path / "config.json").read_text())["agents"][0]["env"]
+    if "ANTHROPIC_AUTH_TOKEN" in auth_env:
+        assert restored["ANTHROPIC_API_KEY"] == ""
+        assert restored["ANTHROPIC_AUTH_TOKEN"] == "${CAB_MODEL_API_KEY}"
+    else:
+        assert restored["ANTHROPIC_API_KEY"] == "${CAB_MODEL_API_KEY}"
+    assert "fresh-key" not in (tmp_path / "config.json").read_text()
+
+
+def test_resume_restores_openclaw_auth_from_fresh_model_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAB_MODEL_API_KEY", "fresh-key")
+    config = {"agents": [{"name": "openclaw", "env": {"OPENAI_API_KEY": "saved-key"}}]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    update_endpoint(tmp_path, "https://model.example.com")
+
+    restored = json.loads((tmp_path / "config.json").read_text())["agents"][0]["env"]
+    assert restored["OPENAI_API_KEY"] == "${CAB_MODEL_API_KEY}"
+    assert "fresh-key" not in (tmp_path / "config.json").read_text()
+
+
 @pytest.mark.parametrize("name,target,filename", [
     ("codex", "/root/.codex/config.toml", "config.toml"),
     ("pi", "/root/.pi/agent/models.json", "models.json"),
@@ -217,7 +296,7 @@ def test_ui_explains_and_offers_manual_resume_for_exhausted_checkpoint(store, mo
 
     page = asyncio.run(api.ui())
 
-    assert "Paused jobs requiring GitHub credentials wait for manual resume" in page
+    assert "Paused jobs requiring credentials wait for manual resume" in page
     assert "Manual resume required" in page
     assert 'data-resume-job-id="manual"' in page
     assert "Resume from checkpoint" in page

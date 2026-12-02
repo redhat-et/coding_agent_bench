@@ -13,10 +13,12 @@ from coding_agent_bench.github_datasets import DATASET_ROOT, GitHubDataset
 from coding_agent_bench.preemption import PAUSE_REQUEST_PATH
 from coding_agent_bench.subagents import (
     ALLOWED_PROVIDER_API_KEY_ENVS,
+    PROVIDER_POLICY_SHA256_ENV,
     load_subagent_providers,
 )
 from coding_agent_bench.utils import storage_endpoint_url
 from coding_agent_bench import VERSION
+from coding_agent_bench.providers import MODEL_API_KEY_ENV
 
 
 DEFAULT_CODING_AGENT_BENCH_IMAGE = f"ghcr.io/redhat-et/coding_agent_bench:v{VERSION}"
@@ -47,46 +49,20 @@ def _provider_env_names(command: list[str]) -> frozenset[str]:
     )
 
 
-def _command_requires_openrouter(command: list[str]) -> bool:
-    """Read encoded subagent providers without exposing credentials."""
-    return "OPENROUTER_API_KEY" in _provider_env_names(command)
+def _ensure_no_operator_reviewer_credentials(provider_envs) -> None:
+    """Fail closed instead of injecting operator reviewer credentials.
 
-
-PROVIDER_POLICY_ENV_NAMES = (
-    "CAB_PROVIDER_ALLOWED_HOSTS",
-    "CAB_PROVIDER_CREDENTIAL_HOSTS",
-    "CAB_PROVIDER_ALLOWED_NPM_PACKAGES",
-)
-
-
-def _provider_policy_env_entries() -> list[dict]:
-    """Forward non-secret operator policy to the trusted worker pod."""
-    return [
-        {"name": name, "value": os.environ[name]}
-        for name in PROVIDER_POLICY_ENV_NAMES
-        if os.environ.get(name)
-    ]
-
-
-def _credential_env_entries(names) -> list[dict]:
-    """Build least-privilege secret references for explicitly requested keys."""
-    entries = []
-    for name in sorted(set(names or ())):
-        if name not in ALLOWED_PROVIDER_API_KEY_ENVS:
-            raise ValueError(f"Unsupported provider credential: {name}")
-        entries.append(
-            {
-                "name": name,
-                "valueFrom": {
-                    "secretKeyRef": {
-                        "name": "job-queue-secret",
-                        "key": name,
-                        "optional": True,
-                    }
-                },
-            }
+    Operator-managed reviewer credentials are not permitted in queue task
+    containers: the benchmark task is untrusted code and can read any variable
+    in its environment. Credential-free reviewers and the request-scoped
+    primary key remain supported.
+    """
+    names = sorted(set(provider_envs or ()))
+    if names:
+        raise ValueError(
+            "Operator-managed reviewer credentials cannot be injected into a "
+            "task pod: " + ", ".join(names)
         )
-    return entries
 
 
 def _build_logged_shell_step(command: list[str], job_dir: str) -> str:
@@ -129,6 +105,66 @@ class OpenshiftJob:
         self._pod_name = f"coding-agent-bench--{self._job_name}"[:58]
         self._clean_legacy_pods = clean_legacy_pods
 
+    @property
+    def model_api_key_secret_name(self) -> str:
+        return f"cab-model-key-{self._job_name}"[:63]
+
+    async def create_model_api_key_secret(
+        self, api_key: SecretStr, *, queue_owned: bool = False
+    ) -> None:
+        """Create the per-job credential Secret without putting it in argv."""
+        labels = {
+            "app": "coding-agent-bench",
+            "coding-agent-bench-job": self._job_name,
+            "coding-agent-bench-purpose": "model-api-key",
+        }
+        if queue_owned:
+            labels["coding-agent-bench-owner"] = "queue"
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": self.model_api_key_secret_name,
+                "labels": labels,
+            },
+            "type": "Opaque",
+            "stringData": {"key": api_key.get_secret_value()},
+        }
+        await self._run_oc_command(["apply", "-f", "-"], stdin_data=json.dumps(secret).encode())
+
+    async def delete_model_api_key_secret(self) -> None:
+        await self._run_oc_command(
+            ["delete", "secret", self.model_api_key_secret_name, "--ignore-not-found"],
+            check=False,
+            timeout_sec=30,
+        )
+
+    async def model_api_key_secret_exists(self) -> bool:
+        stdout, _ = await self._run_oc_command(
+            ["get", "secret", self.model_api_key_secret_name, "-o", "name"],
+            check=False,
+            timeout_sec=30,
+        )
+        return bool((stdout or "").strip())
+
+    async def attach_model_api_key_secret(self) -> None:
+        """Tie the Secret to the Job so Kubernetes can garbage-collect it."""
+        stdout, _ = await self._run_oc_command(
+            ["get", f"job/{self._pod_name}", "-o", "jsonpath={.metadata.uid}"],
+            timeout_sec=30,
+        )
+        uid = (stdout or "").strip()
+        if not uid:
+            raise RuntimeError(f"OpenShift returned no UID for job {self._pod_name}")
+        patch = json.dumps({"metadata": {"ownerReferences": [{
+            "apiVersion": "batch/v1", "kind": "Job", "name": self._pod_name,
+            "uid": uid, "controller": False, "blockOwnerDeletion": False,
+        }]}})
+        await self._run_oc_command(
+            ["patch", "secret", self.model_api_key_secret_name, "--type", "merge", "-p", patch],
+            timeout_sec=30,
+        )
+
     @staticmethod
     def with_github_dataset(spec: dict) -> dict:
         """Gate both new and resume pods until dataset preparation succeeds."""
@@ -153,23 +189,36 @@ class OpenshiftJob:
         return spec
 
     def _resume_job_spec(
-        self, shell_command: str, provider_envs=None
+        self,
+        shell_command: str,
+        model_api_key_secret: str | None = None,
+        provider_envs=None,
+        provider_policy_sha256: str | None = None,
     ) -> dict:
         """Build a pod spec for a resume job with a raw shell command."""
+        _ensure_no_operator_reviewer_credentials(provider_envs)
         env = [
             {"name": "HOME", "value": "/tmp"},
             {"name": "HARBOR_PARENT", "value": self._pod_name},
             {"name": "CAB_PAUSE_REQUEST_PATH", "value": PAUSE_REQUEST_PATH},
             {"name": "STORAGE_ENDPOINT_URL", "value": storage_endpoint_url()},
         ]
-        env.extend(_provider_policy_env_entries())
-        env.extend(_credential_env_entries(provider_envs))
+        if model_api_key_secret:
+            env.append({
+                "name": MODEL_API_KEY_ENV,
+                "valueFrom": {"secretKeyRef": {"name": model_api_key_secret, "key": "key"}},
+            })
+        if provider_policy_sha256:
+            env.append(
+                {"name": PROVIDER_POLICY_SHA256_ENV, "value": provider_policy_sha256}
+            )
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": {"name": self._pod_name, "labels": {"app": "harbor"}},
             "spec": {
                 "backoffLimit": 0,
+                "ttlSecondsAfterFinished": 3600,
                 "template": {
                     "spec": {
                         "restartPolicy": "Never",
@@ -199,10 +248,12 @@ class OpenshiftJob:
         self,
         command: list[str],
         before_script: list[str] = None,
-        openrouter: bool = False,
+        model_api_key_secret: str | None = None,
         provider_envs=None,
+        provider_policy_sha256: str | None = None,
     ) -> dict:
         """Build a benchmark pod that logs output and uploads results before exit."""
+        _ensure_no_operator_reviewer_credentials(provider_envs)
         # Queue pod names use the job UUID; artifacts use Harbor's --job-name.
         artifact_name = self._job_name
         for index, arg in enumerate(command):
@@ -214,19 +265,27 @@ class OpenshiftJob:
             ["uv", "run", "--no-sync", "--no-cache", *command],
             f"/app/jobs/{artifact_name}",
         )
-        # Inject only the credential names this job explicitly requires. Values
-        # come from the queue secret at pod start and never enter job metadata.
         env: list[dict] = [
             {"name": "HARBOR_PARENT", "value": self._pod_name},
             {"name": "CAB_PAUSE_REQUEST_PATH", "value": PAUSE_REQUEST_PATH},
             {"name": "STORAGE_ENDPOINT_URL", "value": storage_endpoint_url()},
         ]
-        required = set(provider_envs or ())
-        required.update(_provider_env_names(command))
-        if openrouter:
-            required.add("OPENROUTER_API_KEY")
-        env.extend(_provider_policy_env_entries())
-        env.extend(_credential_env_entries(required))
+        if model_api_key_secret:
+            env.append(
+                {
+                    "name": MODEL_API_KEY_ENV,
+                    "valueFrom": {
+                        "secretKeyRef": {
+                            "name": model_api_key_secret,
+                            "key": "key",
+                        }
+                    },
+                }
+            )
+        if provider_policy_sha256:
+            env.append(
+                {"name": PROVIDER_POLICY_SHA256_ENV, "value": provider_policy_sha256}
+            )
         volumes = [{"name": "jobs", "emptyDir": {}}]
         volume_mounts = [{"name": "jobs", "mountPath": "/app/jobs"}]
 
@@ -579,6 +638,23 @@ class OpenshiftJob:
             f"Job pod for {self._pod_name} not ready after {timeout_sec} seconds"
         )
 
+    async def _wait_for_job_terminal(self) -> None:
+        """Wait until the Job completes or fails before releasing its Secret."""
+        while True:
+            try:
+                job = await self._get_job()
+            except RuntimeError:
+                await asyncio.sleep(5)
+                continue
+            conditions = {
+                condition.get("type")
+                for condition in (job or {}).get("status", {}).get("conditions", [])
+                if condition.get("status") == "True"
+            }
+            if job is None or conditions.intersection({"Complete", "Failed"}):
+                return
+            await asyncio.sleep(5)
+
     async def prepare_github_dataset(self, source: GitHubDataset, token: SecretStr | None) -> str:
         """Pass credentials over exec stdin, never through pod specs or argv."""
         stdout, _ = await self._run_oc_command(
@@ -643,9 +719,14 @@ class OpenshiftJob:
         self,
         command: list[str],
         before_script: list[str] = None,
-        openrouter: bool = False,
+        model_api_key_secret: str | None = None,
+        provider_policy_sha256: str | None = None,
     ):
-        job_spec = self._job_spec(command, before_script, openrouter=openrouter)
+        job_spec = self._job_spec(
+            command, before_script,
+            model_api_key_secret=model_api_key_secret,
+            provider_policy_sha256=provider_policy_sha256,
+        )
         job_json = json.dumps(job_spec)
 
         try:
@@ -653,8 +734,15 @@ class OpenshiftJob:
                 ["apply", "-f", "-"],
                 stdin_data=job_json.encode(),
             )
+            if model_api_key_secret:
+                await self.attach_model_api_key_secret()
 
             await self._wait_for_job_pod_ready()
+            if model_api_key_secret:
+                try:
+                    await self._wait_for_job_terminal()
+                finally:
+                    await self.delete_model_api_key_secret()
         except (asyncio.CancelledError, KeyboardInterrupt):
             await self._signal_job_pod()
             await self._delete_job()
@@ -667,10 +755,16 @@ class OpenshiftJob:
         self,
         command: list[str],
         before_script: list[str] = None,
-        openrouter: bool = False,
+        model_api_key_secret: str | None = None,
+        provider_policy_sha256: str | None = None,
     ):
         return asyncio.run(
-            self.run_async(command, before_script, openrouter=openrouter)
+            self.run_async(
+                command,
+                before_script,
+                model_api_key_secret=model_api_key_secret,
+                provider_policy_sha256=provider_policy_sha256,
+            )
         )
 
     async def _cleanup_async(self):

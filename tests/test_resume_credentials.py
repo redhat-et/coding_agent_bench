@@ -22,6 +22,8 @@ from coding_agent_bench.subagents import (
     inline_provider_argument,
     is_trusted_primary_endpoint,
     load_subagent_providers,
+    provider_policy_from_config,
+    provider_policy_sha256,
     validate_subagent_provider_policy,
 )
 from coding_agent_bench.utils import validate_extra_harbor_flags
@@ -54,6 +56,10 @@ POLICY_OPENROUTER = [
         "port": None,
         "credential_envs": ["OPENROUTER_API_KEY"],
     }
+]
+
+POLICY_CREDENTIAL_FREE = [
+    {**POLICY_OPENROUTER[0], "credential_envs": []}
 ]
 
 PROVIDER_OPENROUTER = {
@@ -153,7 +159,7 @@ def test_provider_env_names_reads_inline_providers():
     assert _provider_env_names(command) == frozenset({"OPENAI_API_KEY"})
 
 
-def test_job_spec_injects_only_required_provider_credentials():
+def test_job_spec_injects_no_operator_reviewer_credentials():
     spec = OpenshiftJob("job")._job_spec(
         [
             "coding-agent-bench",
@@ -162,80 +168,79 @@ def test_job_spec_injects_only_required_provider_credentials():
             inline_provider_argument(PROVIDER_OPENAI),
         ]
     )
-    env = {
-        item["name"]: item
-        for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
-    }
-
-    assert "OPENAI_API_KEY" in env
-    assert "OPENROUTER_API_KEY" not in env
-    assert env["OPENAI_API_KEY"]["valueFrom"]["secretKeyRef"] == {
-        "name": "job-queue-secret",
-        "key": "OPENAI_API_KEY",
-        "optional": True,
-    }
-    assert "value" not in env["OPENAI_API_KEY"]
-
-
-def test_job_spec_keeps_primary_openrouter_injection():
-    spec = OpenshiftJob("job")._job_spec(
-        ["coding-agent-bench", "run"], openrouter=True
-    )
-    names = [
+    names = {
         item["name"]
         for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
-    ]
+    }
 
-    assert "OPENROUTER_API_KEY" in names
+    assert "OPENAI_API_KEY" not in names
+    assert "OPENROUTER_API_KEY" not in names
 
 
-def test_resume_job_spec_injects_persisted_provider_env_names():
-    spec = OpenshiftJob("job")._resume_job_spec(
-        "echo hi", provider_envs={"OPENAI_API_KEY"}
+def test_job_spec_fails_closed_for_operator_reviewer_credentials():
+    # Operator-managed reviewer credentials are never injected into the task
+    # container; they fail closed instead of silently disappearing.
+    with pytest.raises(ValueError, match="cannot be injected"):
+        OpenshiftJob("job")._job_spec(
+            ["harbor", "run"], provider_envs={"OPENAI_API_KEY"}
+        )
+    with pytest.raises(ValueError, match="cannot be injected"):
+        OpenshiftJob("job")._resume_job_spec(
+            "echo hi", provider_envs={"OPENAI_API_KEY"}
+        )
+
+
+def test_job_spec_injects_only_primary_secret_and_policy_digest():
+    spec = OpenshiftJob("job")._job_spec(
+        ["harbor", "run"],
+        model_api_key_secret="cab-model-key-job",
+        provider_policy_sha256="abc123",
     )
     env = {
         item["name"]: item
         for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
     }
 
-    assert env["OPENAI_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == (
-        "OPENAI_API_KEY"
+    assert env["CAB_MODEL_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "cab-model-key-job",
+        "key": "key",
+    }
+    assert env["CAB_PROVIDER_POLICY_SHA256"]["value"] == "abc123"
+    assert "OPENROUTER_API_KEY" not in env
+    assert "CAB_PROVIDER_ALLOWED_HOSTS" not in env
+
+
+def test_resume_job_spec_injects_primary_secret_and_policy_digest():
+    spec = OpenshiftJob("job")._resume_job_spec(
+        "echo hi", "cab-model-key-job", provider_policy_sha256="abc123"
     )
-    assert "value" not in env["OPENAI_API_KEY"]
+    env = {
+        item["name"]: item
+        for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+
+    assert env["CAB_MODEL_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "key"
+    assert env["CAB_PROVIDER_POLICY_SHA256"]["value"] == "abc123"
+    assert "OPENROUTER_API_KEY" not in env
 
 
-def test_job_spec_forwards_non_secret_provider_policy(monkeypatch):
+def test_job_spec_does_not_forward_global_provider_policy(monkeypatch):
     monkeypatch.setenv("CAB_PROVIDER_ALLOWED_HOSTS", "openrouter.ai")
     monkeypatch.setenv(
         "CAB_PROVIDER_CREDENTIAL_HOSTS",
         '{"OPENROUTER_API_KEY": ["openrouter.ai"]}',
     )
-    spec = OpenshiftJob("job")._job_spec(["coding-agent-bench", "run"])
-    env = {
-        item["name"]: item["value"]
-        for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
-    }
-
-    assert env["CAB_PROVIDER_ALLOWED_HOSTS"] == "openrouter.ai"
-    assert "OPENROUTER_API_KEY" in env["CAB_PROVIDER_CREDENTIAL_HOSTS"]
-
-
-def test_resume_job_spec_forwards_non_secret_provider_policy(monkeypatch):
     monkeypatch.setenv("CAB_PROVIDER_ALLOWED_NPM_PACKAGES", "@ai-sdk/openai")
-    spec = OpenshiftJob("job")._resume_job_spec("echo hi")
-    env = {
-        item["name"]: item["value"]
-        for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
-    }
 
-    assert env["CAB_PROVIDER_ALLOWED_NPM_PACKAGES"] == "@ai-sdk/openai"
-
-
-def test_credential_env_entries_reject_unallowlisted_names():
-    with pytest.raises(ValueError, match="Unsupported provider credential"):
-        OpenshiftJob("job")._resume_job_spec(
-            "echo hi", provider_envs={"AWS_SECRET_ACCESS_KEY"}
-        )
+    for spec in (
+        OpenshiftJob("job")._job_spec(["harbor", "run"]),
+        OpenshiftJob("job")._resume_job_spec("echo hi"),
+    ):
+        names = {
+            item["name"]
+            for item in spec["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        assert not any(name.startswith("CAB_PROVIDER_") for name in names)
 
 
 def test_opencode_templates_credentials_and_harbor_resolves(monkeypatch, tmp_path):
@@ -271,52 +276,77 @@ def test_opencode_templates_credentials_and_harbor_resolves(monkeypatch, tmp_pat
     assert "synthetic-openai-key" not in rendered
 
 
-def test_primary_openrouter_credential_is_templated(monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter")
+def test_primary_openrouter_credential_uses_cab_key_template(monkeypatch):
+    monkeypatch.setenv("CAB_MODEL_API_KEY", "synthetic-openrouter")
     result = OpenCodeAgentConfig().configure(
-        model_name="primary-model", server_url="openrouter"
+        model_name="primary-model",
+        server_url="https://openrouter.ai/api",
+        api_key="synthetic-openrouter",
     )
+    cfg = json.loads(result.agent_env["OPENCODE_CONFIG_CONTENT"])
 
-    assert result.agent_env["OPENROUTER_API_KEY"] == "${OPENROUTER_API_KEY}"
+    assert cfg["provider"]["vllm"]["options"]["apiKey"] == "{env:CAB_MODEL_API_KEY}"
+    assert result.agent_env["CAB_MODEL_API_KEY"] == "${CAB_MODEL_API_KEY}"
     assert "synthetic-openrouter" not in json.dumps(result.agent_env)
-    assert resolve_env_vars(result.agent_env)["OPENROUTER_API_KEY"] == (
+    assert resolve_env_vars(result.agent_env)["CAB_MODEL_API_KEY"] == (
         "synthetic-openrouter"
     )
+    # The legacy shared reviewer key is never injected for the primary.
+    assert "OPENROUTER_API_KEY" not in result.agent_env
 
 
-def test_create_job_persists_names_and_policy_but_not_values(
+def test_create_job_persists_credential_free_policy_and_digest(
     queue, public_dns, monkeypatch
 ):
     monkeypatch.setenv("CAB_PROVIDER_ALLOWED_HOSTS", "openrouter.ai")
-    monkeypatch.setenv("CAB_TRUSTED_PRIMARY_HOSTS", "model.example.com")
-    request = request_with_provider(server_url="https://model.example.com")
+    request = request_with_provider(
+        server_url="https://model.example.com",
+        provider=PROVIDER_NO_CREDENTIAL,
+    )
 
     response = asyncio.run(api.create_job(request))
 
     row = api.job_store.get(response.job_id)
-    assert json.loads(row["provider_envs"]) == ["OPENROUTER_API_KEY"]
+    assert json.loads(row["provider_envs"]) == []
     policy = json.loads(row["provider_policy"])
-    assert policy == POLICY_OPENROUTER
+    assert policy == POLICY_CREDENTIAL_FREE
     assert "options" not in json.dumps(policy)
+    assert row["provider_policy_sha256"] == provider_policy_sha256(policy)
     assert "synthetic" not in json.dumps(row)
 
 
-def test_create_job_persists_primary_openrouter_name(queue, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter")
+def test_create_job_openrouter_primary_uses_url_semantics(queue, public_dns):
     request = api.CreateJobRequest(
         job_name="openrouter-primary",
+        agent="opencode",
+        dataset="example/dataset",
+        model_name="primary-model",
+        server_url="https://openrouter.ai/api",
+    )
+
+    response = asyncio.run(api.create_job(request))
+
+    row = api.job_store.get(response.job_id)
+    # A URL-based OpenRouter primary uses the request-scoped model key, never
+    # the shared reviewer credential.
+    assert json.loads(row["provider_envs"]) == []
+    assert row["provider_policy"] is None
+    assert row["model_api_key_required"] == 0
+
+
+def test_create_job_rejects_legacy_openrouter_sentinel(queue, public_dns):
+    request = api.CreateJobRequest(
+        job_name="openrouter-sentinel",
         agent="opencode",
         dataset="example/dataset",
         model_name="primary-model",
         server_url="openrouter",
     )
 
-    response = asyncio.run(api.create_job(request))
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(api.create_job(request))
 
-    row = api.job_store.get(response.job_id)
-    assert json.loads(row["provider_envs"]) == ["OPENROUTER_API_KEY"]
-    assert row["provider_policy"] is None
-    assert "synthetic-openrouter" not in json.dumps(row)
+    assert exc_info.value.status_code == 400
 
 
 def _resume_row(provider_envs, provider_policy, server_url):
@@ -336,43 +366,43 @@ def _resume_row(provider_envs, provider_policy, server_url):
     }
 
 
-def test_process_queued_job_passes_revalidated_provider_envs(
-    queue, monkeypatch
-):
-    row = _resume_row(
-        ["OPENROUTER_API_KEY"], POLICY_OPENROUTER, "openrouter"
-    )
+def test_process_queued_job_passes_provider_policy_digest(queue, monkeypatch):
+    policy = POLICY_CREDENTIAL_FREE
+    digest = provider_policy_sha256(policy)
+    command = ["bash", "-c", "harbor jobs resume -p /app/jobs/resume-job"]
     api.job_store.insert(
         "resume-job",
-        row["job_name"],
+        "resume-job",
         "opencode",
         "example/dataset",
-        row["model_name"],
-        row["server_url"],
-        json.loads(row["command"]),
-        provider_envs=["OPENROUTER_API_KEY"],
-        provider_policy=POLICY_OPENROUTER,
+        "primary-model",
+        "https://model.example.com",
+        command,
+        provider_policy=policy,
+        provider_policy_sha256=digest,
     )
     captured = {}
 
-    async def capture(_job_id, command, **kwargs):
-        captured["command"] = command
+    async def capture(_job_id, _command, **kwargs):
         captured.update(kwargs)
 
     monkeypatch.setattr(api, "_run_job", capture)
     queued = api.QueuedJob(
         "resume-job",
-        json.loads(row["command"]),
-        "openrouter",
-        row["model_name"],
+        command,
+        "https://model.example.com",
+        "primary-model",
     )
 
     asyncio.run(api._process_queued_job(queued))
 
-    assert captured["provider_envs"] == frozenset({"OPENROUTER_API_KEY"})
+    assert captured["provider_policy_sha256"] == digest
+    assert captured["model_api_key_secret"] is None
 
 
-def test_process_queued_job_rechecks_trust_for_new_jobs(queue, monkeypatch):
+def test_process_queued_job_rejects_operator_reviewer_credentials(
+    queue, monkeypatch
+):
     command = [
         "coding-agent-bench",
         "run",
@@ -390,7 +420,7 @@ def test_process_queued_job_rechecks_trust_for_new_jobs(queue, monkeypatch):
     )
     called = False
 
-    async def capture(_job_id, command, **kwargs):
+    async def capture(_job_id, _command, **_kwargs):
         nonlocal called
         called = True
 
@@ -404,7 +434,7 @@ def test_process_queued_job_rechecks_trust_for_new_jobs(queue, monkeypatch):
     assert not called
     row = api.job_store.get("new-job")
     assert row["status"] == "failed"
-    assert "trusted primary" in (row["error"] or "")
+    assert "Operator-managed reviewer credentials" in (row["error"] or "")
 
 
 def test_process_queued_job_fails_closed_when_resume_reauthorization_fails(
@@ -423,7 +453,7 @@ def test_process_queued_job_fails_closed_when_resume_reauthorization_fails(
     )
     called = False
 
-    async def capture(_job_id, command, **kwargs):
+    async def capture(_job_id, _command, **_kwargs):
         nonlocal called
         called = True
 
@@ -440,20 +470,27 @@ def test_process_queued_job_fails_closed_when_resume_reauthorization_fails(
     assert not called
     row = api.job_store.get("resume-job")
     assert row["status"] == "failed"
-    assert "trusted primary" in (row["error"] or "")
+    assert "Operator-managed reviewer credentials" in (row["error"] or "")
 
 
-def _insert_paused_credential_job(store, job_id="paused-job"):
+def _insert_paused_job(
+    store,
+    *,
+    job_id="paused-job",
+    policy=POLICY_CREDENTIAL_FREE,
+    provider_envs=(),
+):
     store.insert(
         job_id,
         job_id,
         "opencode",
         "example/dataset",
         "primary-model",
-        "openrouter",
+        "https://model.example.com",
         ["bash", "-c", f"harbor jobs resume -p /app/jobs/{job_id}"],
-        provider_envs=["OPENROUTER_API_KEY"],
-        provider_policy=POLICY_OPENROUTER,
+        provider_envs=list(provider_envs),
+        provider_policy=policy,
+        provider_policy_sha256=provider_policy_sha256(policy),
     )
     store.update_status(job_id, api.JobStatus.PAUSED)
 
@@ -461,7 +498,11 @@ def _insert_paused_credential_job(store, job_id="paused-job"):
 def test_resume_endpoint_rejects_revoked_provider_credential(
     queue, monkeypatch
 ):
-    _insert_paused_credential_job(api.job_store)
+    _insert_paused_job(
+        api.job_store,
+        policy=POLICY_OPENROUTER,
+        provider_envs=["OPENROUTER_API_KEY"],
+    )
     monkeypatch.setenv(
         "CAB_PROVIDER_CREDENTIAL_HOSTS",
         '{"OPENROUTER_API_KEY": []}',
@@ -476,7 +517,7 @@ def test_resume_endpoint_rejects_revoked_provider_credential(
 
 
 def test_resume_endpoint_queues_authorized_provider_credentials(queue):
-    _insert_paused_credential_job(api.job_store)
+    _insert_paused_job(api.job_store)
 
     result = asyncio.run(api.resume_job("paused-job"))
 
@@ -485,7 +526,22 @@ def test_resume_endpoint_queues_authorized_provider_credentials(queue):
     assert any(job.job_id == "paused-job" for job in api._job_queue)
 
 
-def test_create_job_rejects_credentials_with_untrusted_primary(
+def test_resume_endpoint_rejects_operator_reviewer_credentials(queue):
+    _insert_paused_job(
+        api.job_store,
+        policy=POLICY_OPENROUTER,
+        provider_envs=["OPENROUTER_API_KEY"],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(api.resume_job("paused-job"))
+
+    assert exc_info.value.status_code == 400
+    assert "Operator-managed reviewer credentials" in exc_info.value.detail
+    assert api.job_store.get("paused-job")["status"] == "paused"
+
+
+def test_create_job_rejects_operator_reviewer_credentials(
     queue, public_dns, monkeypatch
 ):
     monkeypatch.setenv("CAB_PROVIDER_ALLOWED_HOSTS", "openrouter.ai")
@@ -495,7 +551,7 @@ def test_create_job_rejects_credentials_with_untrusted_primary(
         asyncio.run(api.create_job(request))
 
     assert exc_info.value.status_code == 400
-    assert "trusted primary" in exc_info.value.detail
+    assert "Operator-managed reviewer credentials" in exc_info.value.detail
 
 
 def test_create_job_allows_credential_free_provider_with_untrusted_primary(
@@ -513,57 +569,61 @@ def test_create_job_allows_credential_free_provider_with_untrusted_primary(
     assert json.loads(row["provider_envs"]) == []
 
 
-def test_resume_provider_envs_revalidates_current_binding(monkeypatch):
+def test_resume_provider_envs_accepts_credential_free_policy(monkeypatch):
     row = {
-        "provider_envs": json.dumps(["OPENROUTER_API_KEY"]),
-        "provider_policy": json.dumps(POLICY_OPENROUTER),
-        "server_url": "openrouter",
+        "provider_envs": "[]",
+        "provider_policy": json.dumps(POLICY_CREDENTIAL_FREE),
+        "provider_policy_sha256": provider_policy_sha256(POLICY_CREDENTIAL_FREE),
+        "server_url": "https://model.example.com",
     }
-    assert api._resume_provider_envs(row, "openrouter") == frozenset(
-        {"OPENROUTER_API_KEY"}
-    )
-
-    monkeypatch.setenv(
-        "CAB_PROVIDER_CREDENTIAL_HOSTS",
-        '{"OPENROUTER_API_KEY": []}',
-    )
-    with pytest.raises(ValueError, match="not authorized for any provider host"):
-        api._resume_provider_envs(row, "openrouter")
+    assert api._resume_provider_envs(
+        row, "https://model.example.com"
+    ) == frozenset()
 
 
-def test_resume_provider_envs_rejects_untrusted_primary():
+def test_resume_provider_envs_rejects_missing_digest():
+    row = {
+        "provider_envs": "[]",
+        "provider_policy": json.dumps(POLICY_CREDENTIAL_FREE),
+        "server_url": "https://model.example.com",
+    }
+
+    with pytest.raises(ValueError, match="no recorded authorization digest"):
+        api._resume_provider_envs(row, "https://model.example.com")
+
+
+def test_resume_provider_envs_rejects_operator_reviewer_credentials():
     row = {
         "provider_envs": json.dumps(["OPENROUTER_API_KEY"]),
         "provider_policy": json.dumps(POLICY_OPENROUTER),
         "server_url": "https://model.example.com",
     }
 
-    with pytest.raises(ValueError, match="trusted primary"):
+    with pytest.raises(ValueError, match="Operator-managed reviewer credentials"):
         api._resume_provider_envs(row, "https://model.example.com")
 
 
-def test_resume_provider_envs_uses_effective_primary_trust():
+def test_resume_provider_envs_rejects_revoked_credential(monkeypatch):
     row = {
         "provider_envs": json.dumps(["OPENROUTER_API_KEY"]),
         "provider_policy": json.dumps(POLICY_OPENROUTER),
-        "server_url": "nebius-h200",
+        "server_url": "https://model.example.com",
     }
-
-    assert api._resume_provider_envs(row, "nebius-h200") == frozenset(
-        {"OPENROUTER_API_KEY"}
+    monkeypatch.setenv(
+        "CAB_PROVIDER_CREDENTIAL_HOSTS",
+        '{"OPENROUTER_API_KEY": []}',
     )
-    with pytest.raises(ValueError, match="trusted primary"):
-        api._resume_provider_envs(
-            row, "https://real-nebius-endpoint.example.com"
-        )
+
+    with pytest.raises(ValueError, match="not authorized for any provider host"):
+        api._resume_provider_envs(row, "https://model.example.com")
 
 
 def test_resume_provider_envs_legacy_openrouter_primary():
     row = {"provider_envs": "[]", "provider_policy": None, "server_url": "openrouter"}
 
-    assert api._resume_provider_envs(row, "openrouter") == frozenset(
-        {"OPENROUTER_API_KEY"}
-    )
+    # The sentinel no longer grants a shared credential; a legacy row without
+    # a policy carries no operator credential requirements.
+    assert api._resume_provider_envs(row, "openrouter") == frozenset()
 
 
 def test_resume_provider_envs_rejects_legacy_named_credentials_without_policy():
@@ -580,12 +640,13 @@ def test_resume_provider_envs_rejects_legacy_named_credentials_without_policy():
 def test_resume_provider_envs_rejects_stored_set_mismatch():
     row = {
         "provider_envs": json.dumps(["OPENAI_API_KEY"]),
-        "provider_policy": json.dumps(POLICY_OPENROUTER),
-        "server_url": "openrouter",
+        "provider_policy": json.dumps(POLICY_CREDENTIAL_FREE),
+        "provider_policy_sha256": provider_policy_sha256(POLICY_CREDENTIAL_FREE),
+        "server_url": "https://model.example.com",
     }
 
     with pytest.raises(ValueError, match="no longer authorized"):
-        api._resume_provider_envs(row, "openrouter")
+        api._resume_provider_envs(row, "https://model.example.com")
 
 
 def test_job_store_migrates_provider_columns(tmp_path):
@@ -935,43 +996,48 @@ def _provider_config_for_verify(host: str, npm="@ai-sdk/openai-compatible"):
     }
 
 
-def test_verify_provider_policy_accepts_authorized_config(tmp_path):
+def _config_policy_digest(config: dict) -> str:
+    opencode = config["agents"][0]["kwargs"]["opencode_config"]
+    return provider_policy_sha256(provider_policy_from_config(opencode))
+
+
+def test_verify_provider_policy_accepts_authorized_digest(tmp_path, monkeypatch):
     job_dir = tmp_path / "job"
     job_dir.mkdir()
-    (job_dir / "config.json").write_text(
-        json.dumps(
-            _provider_config_for_verify("https://openrouter.ai/api/v1")
-        )
+    config = _provider_config_for_verify("https://openrouter.ai/api/v1")
+    (job_dir / "config.json").write_text(json.dumps(config))
+    monkeypatch.setenv(
+        "CAB_PROVIDER_POLICY_SHA256", _config_policy_digest(config)
     )
 
     resume_module.verify_provider_policy(job_dir)
 
 
-def test_verify_provider_policy_rejects_endpoint_drift(tmp_path):
+def test_verify_provider_policy_rejects_endpoint_drift(tmp_path, monkeypatch):
     job_dir = tmp_path / "job"
     job_dir.mkdir()
+    authorized = _provider_config_for_verify("https://openrouter.ai/api/v1")
+    monkeypatch.setenv(
+        "CAB_PROVIDER_POLICY_SHA256", _config_policy_digest(authorized)
+    )
     (job_dir / "config.json").write_text(
-        json.dumps(
-            _provider_config_for_verify("https://attacker.example/v1")
-        )
+        json.dumps(_provider_config_for_verify("https://attacker.example/v1"))
     )
 
-    with pytest.raises(ValueError, match="may only be sent to openrouter.ai"):
+    with pytest.raises(ValueError, match="does not match the digest"):
         resume_module.verify_provider_policy(job_dir)
 
 
-def test_verify_provider_policy_rejects_unapproved_npm(tmp_path):
+def test_verify_provider_policy_rejects_missing_digest(tmp_path):
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     (job_dir / "config.json").write_text(
-        json.dumps(
-            _provider_config_for_verify(
-                "https://openrouter.ai/api/v1", npm="untrusted-package"
-            )
-        )
+        json.dumps(_provider_config_for_verify("https://openrouter.ai/api/v1"))
     )
 
-    with pytest.raises(ValueError, match="not approved for queue submissions"):
+    # A restored reviewer graph with no recorded authorization digest fails
+    # closed rather than being re-authorized from attacker-controlled metadata.
+    with pytest.raises(ValueError, match="no recorded authorization digest"):
         resume_module.verify_provider_policy(job_dir)
 
 
@@ -1073,6 +1139,34 @@ def test_strict_npm_allowlist_accepts_versioned_operator_package(monkeypatch):
     validate_subagent_provider_policy([provider])
 
 
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "CAB_MODEL_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ],
+)
+def test_strict_rejects_credential_aliasing_into_agent_env(variable):
+    with pytest.raises(ValueError, match="managed by coding-agent-bench"):
+        validate_extra_harbor_flags(
+            ["--ae", f"{variable}=synthetic-value"], set(), strict=True
+        )
+
+
+def test_strict_rejects_agent_option_interpolation():
+    with pytest.raises(ValueError, match="interpolation"):
+        validate_extra_harbor_flags(
+            ["--ae", "EXTRA_VAR=${OPENAI_API_KEY}"], set(), strict=True
+        )
+    # The local CLI keeps its permissive passthrough behavior.
+    validate_extra_harbor_flags(
+        ["--ae", "EXTRA_VAR=${OPENAI_API_KEY}"], set(), strict=False
+    )
+
+
 def test_strict_rejects_unsafe_agent_environment_passthrough():
     for variable in (
         "HTTPS_PROXY",
@@ -1091,7 +1185,9 @@ def test_strict_rejects_unsafe_agent_environment_passthrough():
 
 
 def test_trusted_primary_hosts_policy(monkeypatch):
-    assert is_trusted_primary_endpoint("openrouter")
+    # URL-based OpenRouter is operator-controlled; the removed sentinel is not.
+    assert is_trusted_primary_endpoint("https://openrouter.ai/api")
+    assert not is_trusted_primary_endpoint("openrouter")
     assert is_trusted_primary_endpoint("nebius-h200")
     assert not is_trusted_primary_endpoint("https://model.example.com")
 

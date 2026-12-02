@@ -5,10 +5,14 @@ from pathlib import Path
 
 from harbor.skills import resolve_repo_source
 
+from coding_agent_bench.providers import MODEL_API_KEY_ENV
+from coding_agent_bench.subagents import ALLOWED_PROVIDER_API_KEY_ENVS
+
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_STORAGE_ENDPOINT_URL = "http://harbor-storage:9000"
 SENSITIVE_ENV_KEYS = frozenset(
     {
+        "CAB_MODEL_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "AWS_ACCESS_KEY_ID",
@@ -74,34 +78,40 @@ RESERVED_AGENT_KWARGS: frozenset[str] = frozenset(
 )
 # Agent environment variables that configure OpenCode itself. They are reserved
 # for queue/API passthrough only.
-RESERVED_AGENT_ENVS: frozenset[str] = frozenset(
-    {
-        "OPENCODE_CONFIG",
-        "OPENCODE_CONFIG_CONTENT",
-        "OPENCODE_CONFIG_DIR",
-        # Transport/TLS and code-loading knobs can redirect or intercept
-        # credential-bearing traffic or execute caller-supplied code.
-        "ALL_PROXY",
-        "BASH_ENV",
-        "CURL_CA_BUNDLE",
-        "ENV",
-        "GIT_SSL_NO_VERIFY",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_OPTIONS",
-        "NODE_TLS_REJECT_UNAUTHORIZED",
-        "NO_PROXY",
-        "REQUESTS_CA_BUNDLE",
-        "SSL_CERT_DIR",
-        "SSL_CERT_FILE",
-        "all_proxy",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-    }
+RESERVED_AGENT_ENVS: frozenset[str] = (
+    frozenset(
+        {
+            MODEL_API_KEY_ENV,
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG_DIR",
+            # Transport/TLS and code-loading knobs can redirect or intercept
+            # credential-bearing traffic or execute caller-supplied code.
+            "ALL_PROXY",
+            "BASH_ENV",
+            "CURL_CA_BUNDLE",
+            "ENV",
+            "GIT_SSL_NO_VERIFY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_OPTIONS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "NO_PROXY",
+            "REQUESTS_CA_BUNDLE",
+            "SSL_CERT_DIR",
+            "SSL_CERT_FILE",
+            "all_proxy",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        }
+    )
+    # Reserve every reviewer credential name so queue passthrough cannot alias
+    # operator material into the task environment or the primary key slot.
+    | ALLOWED_PROVIDER_API_KEY_ENVS
 )
 _AGENT_KWARG_FLAGS = frozenset({"--ak", "--agent-kwarg"})
 _AGENT_ENV_FLAGS = frozenset({"--ae", "--agent-env"})
@@ -269,6 +279,10 @@ def validate_extra_harbor_flags(
             if key in reserved:
                 raise ValueError(
                     f"Agent option {key!r} is managed by coding-agent-bench"
+                )
+            if value is not None and ("$" in value or "{env:" in value):
+                raise ValueError(
+                    f"Agent option {key!r} must not use environment interpolation"
                 )
 
 

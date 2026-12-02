@@ -18,6 +18,12 @@ from coding_agent_bench.subagents import (
 from scripts.calculate_metrics import run_identity
 
 
+def _opencode_config(result):
+    """OpenCode config is JSON text on the agent kwargs (Harbor contract)."""
+    value = result.agent_kwargs["opencode_config"]
+    return json.loads(value) if isinstance(value, str) else value
+
+
 SUBAGENT_MARKDOWN = """---
 name: reviewer
 description: Review code
@@ -68,7 +74,7 @@ def test_independent_provider_preserves_endpoint_limits_and_credentials(inputs):
         subagents=[subagent],
         subagent_providers=[provider],
     )
-    config = result.agent_kwargs["opencode_config"]
+    config = _opencode_config(result)
 
     assert config["provider"]["vllm"]["options"]["baseURL"] == "http://primary:8000/v1"
     reviewer = config["provider"]["reviewer"]
@@ -182,7 +188,7 @@ def test_local_command_adds_reviewer_network_host_and_serializes_json(inputs):
     )
 
 
-def test_remote_provider_is_encoded_and_openrouter_secret_is_scoped(inputs):
+def test_remote_provider_is_encoded_and_operator_secret_is_not_injected(inputs):
     _, provider = inputs
     arguments = encode_remote_path_arguments(
         ["coding-agent-bench", "run", "--subagent-provider", str(provider)],
@@ -213,7 +219,8 @@ def test_remote_provider_is_encoded_and_openrouter_secret_is_scoped(inputs):
         "spec"
     ]["containers"][0]["env"]
     names = [item["name"] for item in env]
-    assert "OPENROUTER_API_KEY" in names
+    # Operator reviewer credentials are never forwarded into the task pod.
+    assert "OPENROUTER_API_KEY" not in names
     assert shlex.join(command) in OpenshiftJob("provider-test")._job_spec(command)[
         "spec"
     ]["template"]["spec"]["containers"][0]["args"][0]
@@ -246,7 +253,7 @@ def test_api_and_ui_support_provider_configuration():
     assert "opencode_subagent_provider" in page
 
 
-def _write_identity(path, endpoint, output_limit=250):
+def _write_identity(path, endpoint, output_limit=250, provider_id="vllm"):
     path.mkdir(parents=True)
     (path / "config.json").write_text(
         json.dumps(
@@ -255,7 +262,7 @@ def _write_identity(path, endpoint, output_limit=250):
                 "agents": [
                     {
                         "name": "opencode",
-                        "model_name": "vllm/primary-model",
+                        "model_name": f"{provider_id}/primary-model",
                         "kwargs": {
                             "version": "1.18.1",
                             "subagent_metadata": {
@@ -307,6 +314,86 @@ def test_run_identity_ignores_only_provider_endpoint_changes(tmp_path):
     assert run_identity(tmp_path / "one") != run_identity(tmp_path / "limits")
 
 
+def test_run_identity_distinguishes_primary_provider(tmp_path):
+    _write_identity(tmp_path / "vllm", "https://one.example.com/v1")
+    _write_identity(
+        tmp_path / "openai",
+        "https://api.openai.com/v1",
+        provider_id="openai",
+    )
+
+    # Native OpenAI and vLLM runs for the same model name must not average.
+    assert run_identity(tmp_path / "vllm") != run_identity(tmp_path / "openai")
+
+
+def test_subagent_may_reference_native_openai_primary():
+    subagent = SUBAGENT_MARKDOWN.replace(
+        "reviewer/strong-model", "openai/primary-model"
+    )
+
+    result = OpenCodeAgentConfig().configure(
+        model_name="primary-model",
+        server_url="https://api.openai.com/v1",
+        api_key="sk-test",
+        subagents=[inline_subagent_argument(subagent)],
+    )
+
+    config = _opencode_config(result)
+    assert config["model"] == "openai/primary-model"
+    assert config["agent"]["reviewer"]["model"] == "openai/primary-model"
+
+
+def test_reviewer_provider_named_active_primary_is_rejected():
+    provider = {
+        "openai": {
+            "npm": "@ai-sdk/openai",
+            "options": {
+                "baseURL": "https://api.openai.com/v1",
+                "apiKey": "{env:OPENAI_API_KEY}",
+            },
+            "models": {"strong-model": {"name": "Strong model"}},
+        }
+    }
+    subagent = SUBAGENT_MARKDOWN.replace(
+        "reviewer/strong-model", "openai/strong-model"
+    )
+
+    with pytest.raises(ValueError, match="reserved for the primary"):
+        OpenCodeAgentConfig().configure(
+            model_name="primary-model",
+            server_url="https://api.openai.com/v1",
+            api_key="sk-test",
+            subagents=[inline_subagent_argument(subagent)],
+            subagent_providers=[provider],
+        )
+
+
+def test_reviewer_provider_named_openai_allowed_when_primary_is_vllm(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    provider = {
+        "openai": {
+            "npm": "@ai-sdk/openai",
+            "options": {
+                "baseURL": "https://api.openai.com/v1",
+                "apiKey": "{env:OPENAI_API_KEY}",
+            },
+            "models": {"strong-model": {"name": "Strong model"}},
+        }
+    }
+    subagent = SUBAGENT_MARKDOWN.replace(
+        "reviewer/strong-model", "openai/strong-model"
+    )
+
+    result = OpenCodeAgentConfig().configure(
+        model_name="primary-model",
+        server_url="http://primary:8000",
+        subagents=[inline_subagent_argument(subagent)],
+        subagent_providers=[provider],
+    )
+
+    assert "openai" in _opencode_config(result)["provider"]
+
+
 def test_local_primary_templates_reviewer_credential(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-credential-test")
     subagent = tmp_path / "reviewer.md"
@@ -331,7 +418,7 @@ def test_local_primary_templates_reviewer_credential(monkeypatch, tmp_path):
         subagent_providers=[provider],
     )
 
-    config = result.agent_kwargs["opencode_config"]
+    config = _opencode_config(result)
     assert result.agent_env["OPENROUTER_API_KEY"] == "${OPENROUTER_API_KEY}"
     assert config["provider"]["reviewer"]["options"]["apiKey"] == (
         "{env:OPENROUTER_API_KEY}"
@@ -380,7 +467,7 @@ def test_nested_header_credentials_are_forwarded(monkeypatch):
 
     assert result.agent_env["ANTHROPIC_AUTH_TOKEN"] == "${ANTHROPIC_AUTH_TOKEN}"
     assert result.agent_env["OPENAI_API_KEY"] == "${OPENAI_API_KEY}"
-    headers = result.agent_kwargs["opencode_config"]["provider"]["reviewer"][
+    headers = _opencode_config(result)["provider"]["reviewer"][
         "options"
     ]["headers"]
     assert headers["Authorization"] == "{env:ANTHROPIC_AUTH_TOKEN}"
@@ -482,7 +569,7 @@ def test_hierarchical_model_ids_are_preserved(inputs):
         subagent_providers=[provider],
     )
 
-    config = result.agent_kwargs["opencode_config"]
+    config = _opencode_config(result)
     assert config["provider"]["reviewer"]["models"] == {
         "zai-org/glm-5-3": {"name": "GLM"}
     }
@@ -539,7 +626,10 @@ def test_central_validation_allows_no_subagents_or_providers():
         server_url="http://primary:8000",
     )
 
-    assert result.agent_kwargs is None
+    # No subagent graph is emitted; the base OpenCode provider config is still
+    # supplied for Harbor's native config file.
+    assert "subagent_metadata" not in result.agent_kwargs
+    assert "agent" not in _opencode_config(result)
     assert result.agent_env["OPENCODE_CONFIG_CONTENT"]
 
 
@@ -618,7 +708,7 @@ def test_multiple_providers_are_all_configured(monkeypatch):
         subagent_providers=[provider],
     )
 
-    assert set(result.agent_kwargs["opencode_config"]["provider"]) == {
+    assert set(_opencode_config(result)["provider"]) == {
         "vllm", "reviewer", "reviewer-two"
     }
 
