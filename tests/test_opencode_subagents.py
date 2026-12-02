@@ -27,8 +27,10 @@ from coding_agent_bench.subagents import (
 from coding_agent_bench.utils import cmd_to_string
 from scripts import calculate_metrics as metrics_script
 from scripts.calculate_metrics import (
+    Metrics,
     _redact_json_text,
     _subagent_report_section,
+    create_job_report,
     prettify_command,
     run_identity,
 )
@@ -705,6 +707,222 @@ def test_report_rendering_redacts_credentials():
     assert fake_key not in config
     assert "<redacted>" in command
     assert "<redacted>" in config
+
+
+CR12_MARKER = "sk-cr12-synthetic-marker"
+
+
+def test_report_redaction_handles_string_encoded_nested_json():
+    encoded = json.dumps(
+        {
+            "provider": {
+                "reviewer": {
+                    "options": {
+                        "apiKey": CR12_MARKER,
+                        "headers": {"X-Auth": CR12_MARKER},
+                    }
+                }
+            }
+        }
+    )
+
+    redacted = _redact_json_text(
+        json.dumps(
+            {
+                "kwargs": {"opencode_config": encoded},
+                "env": {"OPENCODE_CONFIG_CONTENT": encoded},
+            }
+        )
+    )
+
+    assert CR12_MARKER not in redacted
+    document = json.loads(redacted)
+    for field in (
+        document["kwargs"]["opencode_config"],
+        document["env"]["OPENCODE_CONFIG_CONTENT"],
+    ):
+        options = json.loads(field)["provider"]["reviewer"]["options"]
+        assert options["apiKey"] == "<redacted>"
+        assert options["headers"]["X-Auth"] == "<redacted>"
+
+
+def test_report_redaction_covers_nested_arrays_and_custom_headers():
+    redacted = _redact_json_text(
+        json.dumps(
+            {
+                "providers": [
+                    {"apiKey": CR12_MARKER},
+                    {"headers": {"Authorization": f"Bearer {CR12_MARKER}"}},
+                ],
+                "note": f"apiKey: {CR12_MARKER}",
+            }
+        )
+    )
+
+    assert CR12_MARKER not in redacted
+    document = json.loads(redacted)
+    assert document["providers"][0]["apiKey"] == "<redacted>"
+    assert (
+        document["providers"][1]["headers"]["Authorization"]
+        == "<redacted>"
+    )
+    assert document["note"] == "apiKey: <redacted>"
+
+
+def test_report_redaction_preserves_placeholders_and_ordinary_strings():
+    document = {
+        "providers": [
+            {
+                "options": {
+                    "apiKey": "{env:OPENAI_API_KEY}",
+                    "headers": {"X-Auth": "${REVIEWER_TOKEN}"},
+                }
+            }
+        ],
+        "note": "All tasks passed; no credentials here.",
+        "before_script": "[ -f setup.sh ] && bash setup.sh",
+        "help": "[Markdown link](https://example.com) input: value",
+    }
+
+    assert json.loads(_redact_json_text(json.dumps(document))) == document
+
+
+def test_report_redaction_fails_closed_on_invalid_json():
+    assert (
+        _redact_json_text('{"apiKey": "' + CR12_MARKER)
+        == "<redacted: invalid JSON>"
+    )
+
+    nested = _redact_json_text(
+        json.dumps(
+            {"kwargs": {"opencode_config": '{"apiKey": "' + CR12_MARKER}}
+        )
+    )
+
+    assert CR12_MARKER not in nested
+    assert "invalid JSON" in nested
+
+    # Non-config strings that merely start with JSON punctuation are preserved.
+    assert json.loads(
+        _redact_json_text(json.dumps({"note": "[not json]"}))
+    ) == {"note": "[not json]"}
+
+
+def test_report_redaction_bounds_deeply_nested_input():
+    document = {"apiKey": CR12_MARKER}
+    for _ in range(100):
+        document = {"nested": document}
+
+    redacted = _redact_json_text(json.dumps(document))
+
+    assert CR12_MARKER not in redacted
+    assert "too deeply nested" in redacted
+
+
+def _write_report_run(path: Path, job_name: str, marker: str | None) -> Path:
+    path.mkdir()
+    credential = marker or "{env:OPENAI_API_KEY}"
+    opencode_config = json.dumps(
+        {
+            "provider": {
+                "reviewer": {
+                    "options": {
+                        "apiKey": credential,
+                        "headers": {"X-Auth": credential},
+                    }
+                }
+            }
+        }
+    )
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "job_name": job_name,
+                "datasets": [{"name": "example/dataset"}],
+                "environment": {"type": "docker"},
+                "agents": [
+                    {
+                        "name": "opencode",
+                        "model_name": "vllm/primary-model",
+                        "kwargs": {"opencode_config": opencode_config},
+                    }
+                ],
+                "n_concurrent_trials": 1,
+            }
+        )
+    )
+    (path / "result.json").write_text(
+        json.dumps(
+            {
+                "n_total_trials": 1,
+                "stats": {
+                    "n_input_tokens": 1,
+                    "n_cache_tokens": 0,
+                    "n_output_tokens": 1,
+                    "cost_usd": 0,
+                    "n_errored_trials": 0,
+                    "evals": {
+                        "evaluation": {
+                            "metrics": [{"reward": 1}],
+                            "exception_stats": {},
+                        }
+                    },
+                },
+                "credentials": (
+                    {"Authorization": f"Bearer {marker}"} if marker else {}
+                ),
+            }
+        )
+    )
+    (path / "lock.json").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "invocation": ["harbor", "run"],
+            }
+        )
+    )
+    return path
+
+
+def test_multi_run_report_redacts_config_and_result_credentials(
+    tmp_path, monkeypatch
+):
+    run_one = _write_report_run(tmp_path / "one", "one", None)
+    run_two = _write_report_run(tmp_path / "two", "two", CR12_MARKER)
+
+    class _ReportSink:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def write(self, value):
+            return len(value)
+
+    monkeypatch.setattr(
+        metrics_script, "open", lambda *args, **kwargs: _ReportSink(),
+        raising=False,
+    )
+    metrics = Metrics(
+        n_tasks=2,
+        n_errors=0,
+        score=1.0,
+        n_input_tokens=10,
+        n_cache_tokens=0,
+        n_output_tokens=5,
+        n_total_tokens=15,
+        agent_time_seconds=60,
+        total_time_seconds=120,
+        cost_usd=0.0,
+    )
+
+    report = create_job_report([run_one, run_two], metrics)
+
+    assert CR12_MARKER not in report
+    assert "{env:OPENAI_API_KEY}" in report
+    assert "<redacted>" in report
 
 
 def _write_identity_config(path: Path, reviewer_model: str, policy_hash: str):

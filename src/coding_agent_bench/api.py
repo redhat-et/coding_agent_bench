@@ -548,7 +548,11 @@ class CreateJobRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_subagents(self):
-        if not (self.subagents or self.subagent_policy or self.subagent_providers):
+        if not (
+            self.subagents
+            or self.subagent_policy is not None
+            or self.subagent_providers
+        ):
             return self
         if self.agent != SupportedAgent.opencode:
             raise ValueError("Subagents are only supported for OpenCode")

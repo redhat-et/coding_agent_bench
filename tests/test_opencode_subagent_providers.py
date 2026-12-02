@@ -543,16 +543,59 @@ def test_central_validation_allows_no_subagents_or_providers():
     assert result.agent_env["OPENCODE_CONFIG_CONTENT"]
 
 
-def test_empty_subagent_policy_is_rejected_by_api():
+def _api_request(**overrides):
+    values = {
+        "job_name": "subagent-policy",
+        "agent": "opencode",
+        "dataset": "example/dataset",
+        "model_name": "primary-model",
+        "server_url": "http://primary:8000",
+    }
+    values.update(overrides)
+    return api.CreateJobRequest(**values)
+
+
+def test_no_subagents_without_policy_is_accepted():
+    request = _api_request()
+
+    assert request.subagent_policy is None
+
+
+@pytest.mark.parametrize("policy", ["", "   ", "\n"])
+def test_no_subagents_with_empty_policy_is_rejected(policy):
+    with pytest.raises(ValueError, match="require a subagent"):
+        _api_request(subagent_policy=policy)
+
+
+def test_no_subagents_with_non_empty_policy_is_rejected():
+    with pytest.raises(ValueError, match="require a subagent"):
+        _api_request(subagent_policy="Escalate to the reviewer.")
+
+
+@pytest.mark.parametrize("agent", ["claude-code", "codex"])
+def test_non_opencode_agent_with_policy_is_rejected(agent):
+    with pytest.raises(ValueError, match="only supported for OpenCode"):
+        _api_request(agent=agent, subagent_policy="")
+
+
+def test_subagents_with_valid_policy_are_accepted():
+    policy = "Escalate to the reviewer subagent."
+    request = _api_request(
+        subagents=[SUBAGENT_MARKDOWN],
+        subagent_providers=[PROVIDER_DOCUMENT],
+        subagent_policy=policy,
+    )
+
+    assert request.subagent_policy == policy
+
+
+@pytest.mark.parametrize("policy", ["", "  \n"])
+def test_empty_subagent_policy_is_rejected_by_api(policy):
     with pytest.raises(ValueError, match="must not be empty"):
-        api.CreateJobRequest(
+        _api_request(
             job_name="empty-policy",
-            agent="opencode",
-            dataset="example/dataset",
-            model_name="primary-model",
-            server_url="http://primary:8000",
             subagents=[SUBAGENT_MARKDOWN],
-            subagent_policy="  \n",
+            subagent_policy=policy,
         )
 
 
