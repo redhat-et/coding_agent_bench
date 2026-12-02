@@ -509,7 +509,20 @@ class NebiusInstanceManager:
         """
         deadline = time.monotonic() + NEBIUS_OPERATION_TIMEOUT_SECONDS
         while True:
-            document = await self.get_operation(operation_id)
+            try:
+                document = await self.get_operation(operation_id)
+            except asyncio.CancelledError:
+                raise
+            except NebiusCommandTimeout:
+                raise
+            except (NebiusCommandError, NebiusCommandNotStarted, ValueError) as error:
+                # Reading the verdict failed; that says nothing about the
+                # mutation itself. Keep the outcome uncertain so reconciliation
+                # never treats a monitoring failure as a rejection.
+                raise NebiusCommandTimeout(
+                    f"Unable to read Nebius {operation} operation {operation_id}; "
+                    "remote outcome needs reconciliation"
+                ) from error
             if self._operation_settled(document):
                 if self._operation_failed(document):
                     status = document.get("status") or {}
@@ -558,14 +571,8 @@ class NebiusInstanceManager:
                 operation_id = self._parse_operation_id(result)
                 if operation_id:
                     logger.info("Nebius %s operation %s submitted", operation, operation_id)
-                    try:
-                        await self.await_operation(operation_id, args, operation)
-                    except NebiusCommandError as error:
-                        # Only a settled verdict may mark the mutation rejected;
-                        # a failed operation read proves nothing about the call.
-                        if getattr(error, "operation_verdict", False) and notify:
-                            notify(PoolPhase.REJECTED, operation)
-                        raise
+                    # The outer handler records a settled verdict exactly once.
+                    await self.await_operation(operation_id, args, operation)
                 else:
                     # The request may have been accepted without a usable id;
                     # never confirm an unverified async mutation.

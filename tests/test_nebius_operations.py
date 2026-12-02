@@ -98,9 +98,13 @@ def test_starved_start_reports_capacity_after_provider_timeout(monkeypatch):
         created(), pending(), pending(), settled(EXHAUSTED_STATUS),
     ], calls)
 
+    recorded = []
+    instance._mutation_callback = lambda phase, operation: recorded.append(phase)
+
     with pytest.raises(NebiusCapacityError) as raised:
         asyncio.run(instance.mutate_instance("start", START_ARGS))
 
+    assert recorded.count(nebius_utils.PoolPhase.REJECTED) == 1
     assert "--async" in calls[0]
     assert calls[1][:4] == ["compute", "instance", "operation", "get"]
     assert "notenoughresources" in str(raised.value).lower().replace("_", "")
@@ -196,16 +200,21 @@ def test_async_success_without_operation_id_stays_uncertain(monkeypatch):
         asyncio.run(instance.mutate_instance("start", START_ARGS))
 
 
-def test_failed_operation_read_does_not_mark_rejected(monkeypatch):
+@pytest.mark.parametrize("read_error", [
+    "rpc error: code = Unavailable desc = transport",
+    "rpc error: code = PermissionDenied desc = cannot read operations",
+    "rpc error: code = Internal desc = backend failure",
+])
+def test_failed_operation_read_does_not_mark_rejected(monkeypatch, read_error):
     """A failed read proves nothing about the mutation, so keep it pending."""
     recorded = []
     instance = manager(monkeypatch, [
         created(),
-        NebiusCommandError(["compute"], 1, "", "rpc error: code = Unavailable desc = transport"),
+        NebiusCommandError(["compute"], 1, "", read_error),
     ])
     instance._mutation_callback = lambda phase, operation: recorded.append(phase)
 
-    with pytest.raises(NebiusCommandTimeout):
+    with pytest.raises(NebiusCommandTimeout, match="Unable to read Nebius start operation"):
         asyncio.run(instance.mutate_instance("start", START_ARGS))
 
     assert nebius_utils.PoolPhase.REJECTED not in recorded
