@@ -6,7 +6,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from coding_agent_bench import api
+from coding_agent_bench import api, nebius_utils
 from coding_agent_bench.nebius_utils import (
     NebiusInstanceManager,
     get_model_max_concurrency,
@@ -121,6 +121,7 @@ def test_create_instance_uses_preemptible_pricing_policy(monkeypatch):
     manager._parent_id = "project-1"
     manager._service_account_id = "service-account-1"
     commands = []
+    monkeypatch.setattr(nebius_utils, "NEBIUS_ASYNC_OPERATIONS", False)
 
     async def instance_exec(args):
         commands.append(args)
@@ -158,6 +159,7 @@ def test_create_instance_omits_preemptible_policy_when_unsupported(monkeypatch):
         commands.append(args)
 
     monkeypatch.setattr(manager, "exec", instance_exec)
+    monkeypatch.setattr(nebius_utils, "NEBIUS_ASYNC_OPERATIONS", False)
     monkeypatch.setattr(
         "coding_agent_bench.nebius_utils.RESOURCE_CONFIG_REGISTRY",
         {"test": NonPreemptibleResource},
@@ -180,6 +182,7 @@ def test_create_profile_updates_existing_profile(monkeypatch, tmp_path):
     manager._parent_id = "project-1"
     manager._tenant_id = "tenant-1"
     commands = []
+    monkeypatch.setattr(nebius_utils, "NEBIUS_ASYNC_OPERATIONS", False)
 
     async def instance_exec(args):
         commands.append(args)
@@ -223,6 +226,7 @@ def test_create_profile_bootstraps_fresh_nebius_config(monkeypatch, tmp_path):
     manager._parent_id = "project-1"
     manager._tenant_id = "tenant-1"
     commands = []
+    monkeypatch.setattr(nebius_utils, "NEBIUS_ASYNC_OPERATIONS", False)
 
     async def instance_exec(args):
         commands.append(args)
@@ -284,6 +288,7 @@ def test_get_instance_scopes_lookup_to_parent(monkeypatch):
     manager = object.__new__(NebiusInstanceManager)
     manager._parent_id = "project-1"
     commands = []
+    monkeypatch.setattr(nebius_utils, "NEBIUS_ASYNC_OPERATIONS", False)
 
     async def instance_exec(args):
         commands.append(args)
