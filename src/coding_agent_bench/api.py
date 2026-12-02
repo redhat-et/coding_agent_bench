@@ -39,6 +39,7 @@ from coding_agent_bench.subagents import (
     load_subagent_providers,
     policy_metadata,
     validate_subagent_configuration,
+    validate_subagent_provider_policy,
 )
 
 import getpass
@@ -543,7 +544,9 @@ class CreateJobRequest(BaseModel):
         from coding_agent_bench.cli import get_cab_option_names
 
         tokens = parse_extra_harbor_lines(values)
-        validate_extra_harbor_flags(tokens, get_cab_option_names())
+        validate_extra_harbor_flags(
+            tokens, get_cab_option_names(), strict=True
+        )
         return values
 
 
@@ -2174,7 +2177,9 @@ def build_cli_command(req: CreateJobRequest):
         from coding_agent_bench.cli import get_cab_option_names
 
         extra_args = parse_extra_harbor_lines(req.extra_harbor_flags)
-        validate_extra_harbor_flags(extra_args, get_cab_option_names())
+        validate_extra_harbor_flags(
+            extra_args, get_cab_option_names(), strict=True
+        )
         command += ["--", *extra_args]
 
     return command
@@ -2246,6 +2251,15 @@ async def create_job(
         validate_remote_skill_sources(req.skills)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    # Queue submitters are potentially untrusted. Enforce operator endpoint
+    # restrictions and credential-to-host binding at the API boundary. The local
+    # CLI keeps the permissive provider behavior.
+    if req.subagent_providers:
+        try:
+            validate_subagent_provider_policy(req.subagent_providers)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     submitted_dataset = req.dataset
     if req.github_dataset:

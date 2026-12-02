@@ -355,12 +355,17 @@ def test_missing_reviewer_credential_is_rejected(inputs, monkeypatch):
 
 def test_nested_header_credentials_are_forwarded(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "anthropic-header-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-header-test")
     provider = {
         "reviewer": {
             "npm": "@ai-sdk/openai-compatible",
             "options": {
                 "baseURL": "https://reviewer.example.com/api",
-                "headers": {"Authorization": "{env:ANTHROPIC_AUTH_TOKEN}"},
+                "headers": {
+                    "Authorization": "{env:ANTHROPIC_AUTH_TOKEN}",
+                    "X-Auth": "{env:ANTHROPIC_AUTH_TOKEN}",
+                    "X-Trace": "trace-{env:OPENAI_API_KEY}",
+                },
             },
             "models": {"strong-model": {"name": "Strong model"}},
         }
@@ -374,9 +379,80 @@ def test_nested_header_credentials_are_forwarded(monkeypatch):
     )
 
     assert result.agent_env["ANTHROPIC_AUTH_TOKEN"] == "anthropic-header-test"
-    assert result.agent_kwargs["opencode_config"]["provider"]["reviewer"]["options"][
-        "headers"
-    ]["Authorization"] == "{env:ANTHROPIC_AUTH_TOKEN}"
+    assert result.agent_env["OPENAI_API_KEY"] == "openai-header-test"
+    headers = result.agent_kwargs["opencode_config"]["provider"]["reviewer"][
+        "options"
+    ]["headers"]
+    assert headers["Authorization"] == "{env:ANTHROPIC_AUTH_TOKEN}"
+    assert headers["X-Auth"] == "{env:ANTHROPIC_AUTH_TOKEN}"
+    assert headers["X-Trace"] == "trace-{env:OPENAI_API_KEY}"
+
+
+def test_max_tokens_option_is_not_treated_as_a_credential():
+    provider = {
+        "reviewer": {
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {
+                "baseURL": "https://reviewer.example.com/api",
+                "maxTokens": 4096,
+                "maxOutputTokens": 1024,
+                "tokenBudget": 512,
+            },
+            "models": {"strong-model": {"name": "Strong model"}},
+        }
+    }
+
+    definition = load_subagent_providers([provider])[0]
+
+    assert definition.required_api_key_envs() == frozenset()
+
+
+def test_credential_like_header_rejects_literal_and_embedded_secret():
+    for value in ("literal-secret", "Bearer {env:OPENAI_API_KEY}"):
+        provider = {
+            "reviewer": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": "https://reviewer.example.com/api",
+                    "headers": {"X-Auth": value},
+                },
+                "models": {"strong-model": {"name": "Strong model"}},
+            }
+        }
+        with pytest.raises(ValueError, match="without a literal secret"):
+            load_subagent_providers([provider])
+
+
+def test_unsupported_env_reference_in_non_credential_field_is_rejected():
+    provider = {
+        "reviewer": {
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {
+                "baseURL": "https://reviewer.example.com/api",
+                "headers": {"X-Trace": "{env:AWS_SECRET_ACCESS_KEY}"},
+            },
+            "models": {"strong-model": {"name": "Strong model"}},
+        }
+    }
+
+    with pytest.raises(ValueError, match="unsupported credential environment"):
+        load_subagent_providers([provider])
+
+
+def test_provider_document_input_is_not_mutated():
+    provider = {
+        "reviewer": {
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": "https://reviewer.example.com/api"},
+            "models": {"strong-model": {"name": "Strong model"}},
+        }
+    }
+
+    load_subagent_providers([provider])
+
+    assert provider["reviewer"]["options"]["baseURL"] == (
+        "https://reviewer.example.com/api"
+    )
 
 
 def test_hierarchical_model_ids_are_preserved(inputs):

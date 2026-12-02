@@ -52,6 +52,37 @@ BLOCKED_HARBOR_FLAGS: frozenset[str] = frozenset(
         "-o",
     }
 )
+# Harbor options that CAB now generates from its own validated configuration.
+# They are blocked only for queue/API passthrough, where the requester is not
+# trusted with network policy or instruction-file access; local CLI runs keep
+# the existing passthrough behavior.
+CAB_OWNED_HARBOR_FLAGS: frozenset[str] = frozenset(
+    {
+        "--extra-instruction-path",
+        "--allow-agent-host",
+    }
+)
+# Agent kwargs that select CAB-owned configuration or read files inside the
+# Harbor worker pod. They are reserved for queue/API passthrough only.
+RESERVED_AGENT_KWARGS: frozenset[str] = frozenset(
+    {
+        "opencode_config",
+        "subagent_metadata",
+        "version",
+        "prompt_template_path",
+    }
+)
+# Agent environment variables that configure OpenCode itself. They are reserved
+# for queue/API passthrough only.
+RESERVED_AGENT_ENVS: frozenset[str] = frozenset(
+    {
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CONFIG_DIR",
+    }
+)
+_AGENT_KWARG_FLAGS = frozenset({"--ak", "--agent-kwarg"})
+_AGENT_ENV_FLAGS = frozenset({"--ae", "--agent-env"})
 
 
 def storage_endpoint_url() -> str:
@@ -165,11 +196,31 @@ def harbor_flag_name(token: str) -> str | None:
     return token[:2]
 
 
+def _agent_option_value(
+    token: str, tokens: list[str], index: int
+) -> str | None:
+    """Return the KEY=VALUE payload following an ``--ak``/``--ae`` token."""
+    if "=" in token:
+        return token.split("=", 1)[1]
+    if index + 1 < len(tokens):
+        return tokens[index + 1]
+    return None
+
+
 def validate_extra_harbor_flags(
-    tokens: list[str], cab_flags: set[str] | frozenset[str]
+    tokens: list[str],
+    cab_flags: set[str] | frozenset[str],
+    *,
+    strict: bool = False,
 ) -> None:
-    """Reject blocked Harbor flags and duplicate CAB-owned options."""
-    for token in tokens:
+    """Reject blocked Harbor flags and duplicate CAB-owned options.
+
+    ``strict`` is used for the queue API, where requesters are potentially
+    untrusted. It additionally blocks Harbor options and agent kwargs/envs that
+    CAB owns or that can read files in the Harbor worker pod. Local CLI runs use
+    the default permissive mode.
+    """
+    for index, token in enumerate(tokens):
         flag = harbor_flag_name(token)
         if flag is None:
             continue
@@ -179,6 +230,24 @@ def validate_extra_harbor_flags(
             raise ValueError(
                 f"Harbor flag {flag!r} is already supported by coding-agent-bench"
             )
+        if not strict:
+            continue
+        if flag in CAB_OWNED_HARBOR_FLAGS:
+            raise ValueError(
+                f"Harbor flag {flag!r} is managed by coding-agent-bench"
+            )
+        if flag in _AGENT_KWARG_FLAGS or flag in _AGENT_ENV_FLAGS:
+            value = _agent_option_value(token, tokens, index)
+            key = value.split("=", 1)[0].strip() if value else None
+            reserved = (
+                RESERVED_AGENT_KWARGS
+                if flag in _AGENT_KWARG_FLAGS
+                else RESERVED_AGENT_ENVS
+            )
+            if key in reserved:
+                raise ValueError(
+                    f"Agent option {key!r} is managed by coding-agent-bench"
+                )
 
 
 def envs_to_export_lines(envs: dict[str, str]) -> str:

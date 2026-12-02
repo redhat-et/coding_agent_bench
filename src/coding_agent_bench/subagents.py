@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import json
+import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -21,9 +23,29 @@ MAX_SUBAGENT_PAYLOAD_BYTES = 1024 * 1024
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.:-]+)+$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]+(?:/[A-Za-z0-9_.:@-]+)*$")
-_ENV_INTERPOLATION_RE = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
+_ENV_VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_ENV_INTERPOLATION_RE = re.compile(rf"^\{{env:({_ENV_VAR_NAME})\}}$")
+_ENV_REFERENCE_RE = re.compile(rf"\{{env:({_ENV_VAR_NAME})\}}")
 SENSITIVE_PROVIDER_FIELD_RE = re.compile(
-    r"(?:api[_-]?key|authorization|token|secret|password)", re.IGNORECASE
+    r"(?:^|[_\-])"
+    r"(?:api[_\-]?key|access[_\-]?token|auth(?:orization)?|token|"
+    r"secret(?:[_\-]?key)?|client[_\-]?secret|password)"
+    r"(?:$|[_\-])",
+    re.IGNORECASE,
+)
+# Recognise camelCase credential names that do not start a field name, e.g.
+# ``openaiApiKey``. This must not match benign options such as ``maxTokens``.
+_CREDENTIAL_FIELD_SUFFIXES = (
+    "apikey",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "authorization",
+    "secret",
+    "secretkey",
+    "clientsecret",
+    "password",
 )
 ALLOWED_PROVIDER_API_KEY_ENVS = frozenset(
     {
@@ -42,6 +64,33 @@ ALLOWED_PROVIDER_API_KEY_ENVS = frozenset(
         "XAI_API_KEY",
     }
 )
+PROVIDER_ALLOWED_HOSTS_ENV = "CAB_PROVIDER_ALLOWED_HOSTS"
+PROVIDER_CREDENTIAL_HOSTS_ENV = "CAB_PROVIDER_CREDENTIAL_HOSTS"
+# Providers whose canonical host can be inferred when no baseURL is supplied.
+DEFAULT_PROVIDER_HOSTS = {
+    "anthropic": "api.anthropic.com",
+    "deepseek": "api.deepseek.com",
+    "google": "generativelanguage.googleapis.com",
+    "groq": "api.groq.com",
+    "mistral": "api.mistral.ai",
+    "openai": "api.openai.com",
+    "openrouter": "openrouter.ai",
+    "xai": "api.x.ai",
+}
+# Credential environment variables may only be sent to these hosts unless the
+# operator overrides them through CAB_PROVIDER_CREDENTIAL_HOSTS.
+DEFAULT_CREDENTIAL_HOSTS = {
+    "ANTHROPIC_API_KEY": frozenset({"api.anthropic.com"}),
+    "ANTHROPIC_AUTH_TOKEN": frozenset({"api.anthropic.com"}),
+    "DEEPSEEK_API_KEY": frozenset({"api.deepseek.com"}),
+    "GEMINI_API_KEY": frozenset({"generativelanguage.googleapis.com"}),
+    "GOOGLE_API_KEY": frozenset({"generativelanguage.googleapis.com"}),
+    "GROQ_API_KEY": frozenset({"api.groq.com"}),
+    "MISTRAL_API_KEY": frozenset({"api.mistral.ai"}),
+    "OPENAI_API_KEY": frozenset({"api.openai.com"}),
+    "OPENROUTER_API_KEY": frozenset({"openrouter.ai"}),
+    "XAI_API_KEY": frozenset({"api.x.ai"}),
+}
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
@@ -129,8 +178,140 @@ def _read_subagent(source: str | Path) -> tuple[str, str, bytes]:
     return str(path.resolve()), _decode_payload(payload), payload
 
 
-def validate_provider_endpoint(endpoint: str):
-    """Validate and normalize an OpenCode provider HTTP(S) endpoint."""
+def _parse_host_entry(entry: str) -> tuple[str, int | None]:
+    """Parse an operator host entry (``host`` or ``host:port``/``[v6]:port``)."""
+    value = entry.strip().lower().rstrip(".")
+    if not value:
+        raise ValueError("Provider host entries must not be empty")
+    if "*" in value or "://" in value or "/" in value:
+        raise ValueError(f"Invalid provider host entry: {entry!r}")
+    port: int | None = None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            raise ValueError(f"Invalid provider host entry: {entry!r}")
+        host = value[1:end]
+        remainder = value[end + 1 :]
+        if remainder:
+            if not remainder.startswith(":"):
+                raise ValueError(f"Invalid provider host entry: {entry!r}")
+            port = _parse_host_port(remainder[1:], entry)
+    elif value.count(":") == 1:
+        host, port_text = value.split(":", 1)
+        port = _parse_host_port(port_text, entry)
+    else:
+        host = value
+    if not host or not re.fullmatch(r"[a-z0-9_.:-]+", host):
+        raise ValueError(f"Invalid provider host entry: {entry!r}")
+    return host, port
+
+
+def _parse_host_port(value: str, entry: str) -> int:
+    if not value.isdigit():
+        raise ValueError(f"Invalid provider host entry: {entry!r}")
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Invalid provider host entry: {entry!r}")
+    return port
+
+
+def _provider_allowed_hosts() -> tuple[tuple[str, int | None], ...] | None:
+    """Return the operator endpoint allowlist, or None for public-HTTPS policy."""
+    raw = os.environ.get(PROVIDER_ALLOWED_HOSTS_ENV)
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ValueError(f"{PROVIDER_ALLOWED_HOSTS_ENV} must contain at least one host")
+    entries = tuple(
+        _parse_host_entry(part) for part in raw.split(",") if part.strip()
+    )
+    if not entries:
+        raise ValueError(f"{PROVIDER_ALLOWED_HOSTS_ENV} must contain at least one host")
+    return entries
+
+
+def _host_allowed(
+    host: str,
+    scheme: str,
+    port: int | None,
+    entries: tuple[tuple[str, int | None], ...],
+) -> bool:
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    normalized = host.rstrip(".").lower()
+    return any(
+        entry_host == normalized and (entry_port is None or entry_port == effective_port)
+        for entry_host, entry_port in entries
+    )
+
+
+def _credential_host_bindings() -> dict[str, frozenset[str]]:
+    """Return credential-env-to-host bindings, with operator overrides."""
+    bindings = {
+        variable: frozenset(hosts)
+        for variable, hosts in DEFAULT_CREDENTIAL_HOSTS.items()
+    }
+    raw = os.environ.get(PROVIDER_CREDENTIAL_HOSTS_ENV)
+    if raw is None:
+        return bindings
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"{PROVIDER_CREDENTIAL_HOSTS_ENV} must be a JSON object"
+        ) from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"{PROVIDER_CREDENTIAL_HOSTS_ENV} must be a JSON object")
+    for variable, hosts in document.items():
+        if not isinstance(variable, str) or not re.fullmatch(_ENV_VAR_NAME, variable):
+            raise ValueError(
+                f"{PROVIDER_CREDENTIAL_HOSTS_ENV} contains an invalid variable name"
+            )
+        if not isinstance(hosts, list) or not all(
+            isinstance(host, str) for host in hosts
+        ):
+            raise ValueError(
+                f"{PROVIDER_CREDENTIAL_HOSTS_ENV} values must be lists of hosts"
+            )
+        bindings[variable] = frozenset(
+            _parse_host_entry(host)[0] for host in hosts
+        )
+    return bindings
+
+
+def _checked_provider_env(field: str | None, variable: str) -> str:
+    if variable not in ALLOWED_PROVIDER_API_KEY_ENVS:
+        if field is None:
+            raise ValueError(
+                "OpenCode provider references an unsupported credential "
+                "environment variable"
+            )
+        raise ValueError(
+            f"OpenCode provider field {field!r} references an unsupported "
+            "credential environment variable"
+        )
+    return variable
+
+
+def _is_credential_field(key: str) -> bool:
+    if SENSITIVE_PROVIDER_FIELD_RE.search(key):
+        return True
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(normalized.endswith(suffix) for suffix in _CREDENTIAL_FIELD_SUFFIXES)
+
+
+def validate_provider_endpoint(
+    endpoint: str,
+    *,
+    strict: bool = False,
+    allowed_hosts: tuple[tuple[str, int | None], ...] | None = None,
+):
+    """Validate an OpenCode provider HTTP(S) endpoint.
+
+    ``strict`` is used for queue/API submissions. If the operator configured an
+    allowlist, only those hosts are accepted (which permits private/HTTP
+    endpoints). Otherwise the endpoint must be public HTTPS, reusing the model
+    server host policy. Local CLI runs keep the permissive default.
+    """
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValueError("OpenCode provider endpoint must be an HTTP(S) URL")
     parsed = urlsplit(endpoint)
@@ -142,21 +323,57 @@ def validate_provider_endpoint(endpoint: str):
         raise ValueError("OpenCode provider endpoint must not contain a query or fragment")
     if "*" in unquote(parsed.hostname) or "*" in unquote(parsed.path):
         raise ValueError("OpenCode provider endpoint must not contain wildcards")
+    if "{" in endpoint or "}" in endpoint:
+        raise ValueError(
+            "OpenCode provider endpoint must not contain interpolation markers"
+        )
     try:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("OpenCode provider endpoint contains an invalid port") from exc
     if port == 0:
         raise ValueError("OpenCode provider endpoint port must be between 1 and 65535")
+    if strict:
+        host = parsed.hostname.rstrip(".").lower()
+        entries = (
+            allowed_hosts
+            if allowed_hosts is not None
+            else _provider_allowed_hosts()
+        )
+        if entries is not None:
+            if not _host_allowed(host, parsed.scheme, port, entries):
+                raise ValueError(
+                    f"OpenCode provider endpoint host {host!r} is not approved "
+                    f"by {PROVIDER_ALLOWED_HOSTS_ENV}"
+                )
+        else:
+            # Reuse the model-server policy so private, loopback, link-local and
+            # reserved addresses cannot be submitted through the queue API.
+            from coding_agent_bench.intake.validation import validate_server_url
+
+            errors = validate_server_url(endpoint, require_https=True)
+            if errors:
+                raise ValueError(
+                    "OpenCode provider endpoint is not permitted: "
+                    + "; ".join(errors)
+                )
     return parsed
 
 
-def _required_provider_envs(value: Any) -> frozenset[str]:
-    """Return credential environment variables referenced by provider options."""
+def _required_provider_envs(
+    value: Any, *, field: str | None = None
+) -> frozenset[str]:
+    """Return credential environment variables referenced by provider options.
+
+    Credential-named fields must be a single ``{env:VARIABLE}`` reference.
+    References in other string values (for example an ``X-Auth`` header) are
+    collected too, and every variable is still checked against the allowlist.
+    """
     required: set[str] = set()
     if isinstance(value, dict):
         for key, item in value.items():
-            if SENSITIVE_PROVIDER_FIELD_RE.search(str(key)):
+            key_text = str(key)
+            if _is_credential_field(key_text):
                 if not isinstance(item, str):
                     raise ValueError(
                         f"OpenCode provider credential field {key!r} must be a string"
@@ -167,19 +384,53 @@ def _required_provider_envs(value: Any) -> frozenset[str]:
                         f"OpenCode provider credential field {key!r} must use "
                         "{{env:VARIABLE_NAME}} without a literal secret"
                     )
-                variable = match.group(1)
-                if variable not in ALLOWED_PROVIDER_API_KEY_ENVS:
-                    raise ValueError(
-                        f"OpenCode provider credential field {key!r} references "
-                        "an unsupported credential environment variable"
-                    )
-                required.add(variable)
+                required.add(_checked_provider_env(key_text, match.group(1)))
             else:
-                required.update(_required_provider_envs(item))
+                required.update(_required_provider_envs(item, field=key_text))
     elif isinstance(value, list):
         for item in value:
-            required.update(_required_provider_envs(item))
+            required.update(_required_provider_envs(item, field=field))
+    elif isinstance(value, str):
+        for match in _ENV_REFERENCE_RE.finditer(value):
+            required.add(_checked_provider_env(field, match.group(1)))
     return frozenset(required)
+
+
+def _effective_provider_host(name: str, options: dict[str, Any]) -> str | None:
+    endpoint = options.get("baseURL")
+    if endpoint is not None:
+        parsed = validate_provider_endpoint(endpoint)
+        return parsed.hostname.rstrip(".").lower()
+    return DEFAULT_PROVIDER_HOSTS.get(name)
+
+
+def _validate_credential_hosts(
+    provider_name: str, required: frozenset[str], host: str | None
+) -> None:
+    """Fail closed unless each referenced credential is bound to the endpoint."""
+    if not required:
+        return
+    bindings = _credential_host_bindings()
+    for variable in sorted(required):
+        allowed = bindings.get(variable, frozenset())
+        if host is None:
+            raise ValueError(
+                f"OpenCode provider {provider_name!r} references {variable} "
+                "without a baseURL; strict validation cannot bind the credential "
+                "to a host"
+            )
+        if not allowed:
+            raise ValueError(
+                f"OpenCode provider {provider_name!r} references {variable}, "
+                "which is not authorized for any provider host; configure "
+                f"{PROVIDER_CREDENTIAL_HOSTS_ENV}"
+            )
+        if host not in allowed:
+            raise ValueError(
+                f"OpenCode provider {provider_name!r} references {variable}, "
+                f"which may only be sent to {', '.join(sorted(allowed))}; "
+                f"endpoint host is {host!r}"
+            )
 
 
 def _decode_payload(payload: bytes) -> str:
@@ -304,8 +555,16 @@ def _parse_provider_document(markdown: str) -> dict[str, Any]:
 
 def validate_subagent_provider_document(
     document: dict[str, Any],
+    *,
+    strict: bool = False,
+    allowed_hosts: tuple[tuple[str, int | None], ...] | None = None,
 ) -> list[SubagentProviderDefinition]:
-    """Validate an OpenCode provider mapping without embedding credentials."""
+    """Validate an OpenCode provider mapping without embedding credentials.
+
+    ``strict`` enforces queue/API endpoint and credential-host policy; the
+    document is deep-copied so caller-owned request data is never mutated.
+    """
+    document = copy.deepcopy(document)
     definitions: list[SubagentProviderDefinition] = []
     try:
         json.dumps(document, allow_nan=False)
@@ -329,13 +588,32 @@ def validate_subagent_provider_document(
         if not isinstance(options, dict):
             raise ValueError(f"OpenCode provider {name!r} options must be a mapping")
         if "baseURL" in options:
-            endpoint = validate_provider_endpoint(options["baseURL"])
+            endpoint = validate_provider_endpoint(
+                options["baseURL"], strict=strict, allowed_hosts=allowed_hosts
+            )
             if endpoint.path.rstrip("/").endswith("/v1"):
                 normalized = options["baseURL"].rstrip("/")
             else:
                 normalized = options["baseURL"].rstrip("/") + "/v1"
             options["baseURL"] = normalized
-        _required_provider_envs(options)
+        required_envs = _required_provider_envs(options)
+        if strict:
+            host = _effective_provider_host(name, options)
+            if options.get("baseURL") is None:
+                if host is None:
+                    raise ValueError(
+                        f"OpenCode provider {name!r} requires a baseURL for "
+                        "strict validation"
+                    )
+                entries = _provider_allowed_hosts()
+                if entries is not None and not _host_allowed(
+                    host, "https", None, entries
+                ):
+                    raise ValueError(
+                        f"OpenCode provider endpoint host {host!r} is not "
+                        f"approved by {PROVIDER_ALLOWED_HOSTS_ENV}"
+                    )
+            _validate_credential_hosts(name, required_envs, host)
         models = config.get("models")
         if not isinstance(models, dict) or not models:
             raise ValueError(
@@ -431,6 +709,9 @@ def validate_subagent_configuration(
 
 def load_subagent_providers(
     sources: list[str | Path | dict[str, Any]] | None,
+    *,
+    strict: bool = False,
+    allowed_hosts: tuple[tuple[str, int | None], ...] | None = None,
 ) -> list[SubagentProviderDefinition]:
     definitions: list[SubagentProviderDefinition] = []
     names: set[str] = set()
@@ -444,14 +725,18 @@ def load_subagent_providers(
                     f"OpenCode subagent provider payload exceeds "
                     f"{MAX_SUBAGENT_PAYLOAD_BYTES} bytes"
                 )
-            document_definitions = validate_subagent_provider_document(source)
+            document_definitions = validate_subagent_provider_document(
+                source, strict=strict, allowed_hosts=allowed_hosts
+            )
             source_reference = "<inline API document>"
         else:
             source_reference, payload, document = _read_provider_document(source)
             source_payload = payload
             try:
                 document_definitions = validate_subagent_provider_document(
-                    _parse_provider_document(document)
+                    _parse_provider_document(document),
+                    strict=strict,
+                    allowed_hosts=allowed_hosts,
                 )
             except ValueError:
                 raise
@@ -480,6 +765,17 @@ def load_subagent_providers(
                     )
                 )
     return definitions
+
+
+def validate_subagent_provider_policy(
+    sources: list[str | Path | dict[str, Any]] | None,
+) -> None:
+    """Enforce queue/API endpoint and credential-host policy.
+
+    Raised errors are safe to return to the requester: they name provider
+    fields/hosts but never include credential values.
+    """
+    load_subagent_providers(sources, strict=True)
 
 
 def subagents_to_opencode_config(definitions: list[SubagentDefinition]) -> dict[str, Any]:

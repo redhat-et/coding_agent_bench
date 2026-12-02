@@ -259,6 +259,18 @@ environment forwarding may still place the raw environment value in process
 arguments and lock artifacts, so credential isolation is not claimed beyond the
 OpenCode configuration and rendered reports.
 
+Queue/API submissions are validated more strictly than trusted local CLI runs.
+By default, subagent provider endpoints must be public HTTPS. Operators can set
+`CAB_PROVIDER_ALLOWED_HOSTS` to an allowlist of `host[:port]` entries, which
+also permits approved private or HTTP endpoints. Credential environment
+variables are bound to authorized provider hosts via
+`CAB_PROVIDER_CREDENTIAL_HOSTS` (a JSON object; common public providers have
+defaults), and an unbound or unmapped credential is rejected. The queue API also
+rejects passthrough of CAB-owned Harbor options such as
+`--extra-instruction-path`/`--allow-agent-host` and reserved
+`--ak`/`--ae` configuration. Local CLI runs keep the permissive behavior for
+experimental environments. See `.env.example` for the queue settings.
+
 Harbor records the OpenCode version, primary model, subagent names and models,
 definition SHA-256 hashes, provider source/configuration hashes, and
 escalation-policy hash in the job configuration. Generated reports include these
