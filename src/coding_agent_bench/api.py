@@ -15,7 +15,11 @@ from pathlib import Path
 
 from coding_agent_bench.builder import SupportedAgent, HarborCommandBuilder
 from coding_agent_bench.intake.validation import validate_server_url
-from coding_agent_bench.job import OpenshiftJob, _build_logged_shell_step
+from coding_agent_bench.job import (
+    OpenshiftJob,
+    _build_logged_shell_step,
+    _provider_env_names,
+)
 from coding_agent_bench.nebius_utils import NebiusInstanceManager, RESOURCE_CONFIG_REGISTRY, get_model_max_concurrency
 from coding_agent_bench.models import ModelConfig, MODEL_REGISTRY
 from coding_agent_bench.utils import (
@@ -32,12 +36,16 @@ from coding_agent_bench import VERSION
 from coding_agent_bench.preemption import CANCELLED_ERROR_TYPE, PAUSE_PLUGIN
 from coding_agent_bench.resume import is_resume_command, resume_options, results_job_name
 from coding_agent_bench.subagents import (
+    ALLOWED_PROVIDER_API_KEY_ENVS,
+    build_provider_policy,
     inline_policy_argument,
     inline_provider_argument,
     inline_subagent_argument,
+    is_trusted_primary_endpoint,
     load_subagent_definitions,
     load_subagent_providers,
     policy_metadata,
+    validate_persisted_provider_policy,
     validate_subagent_configuration,
     validate_subagent_provider_policy,
 )
@@ -520,6 +528,24 @@ class CreateJobRequest(BaseModel):
         description="Stable key used to safely retry creation of the same job",
     )
 
+    @field_validator("job_name")
+    @classmethod
+    def validate_job_name(cls, value: str) -> str:
+        """Keep job artifacts and persisted policies inside the jobs root."""
+        if (
+            not value
+            or not value.strip()
+            or value in {".", ".."}
+            or "/" in value
+            or "\\" in value
+            or "\x00" in value
+            or Path(value).is_absolute()
+        ):
+            raise ValueError(
+                "job_name must be a single relative path component"
+            )
+        return value
+
     @model_validator(mode="after")
     def validate_subagents(self):
         if not (self.subagents or self.subagent_policy or self.subagent_providers):
@@ -628,7 +654,9 @@ class JobStore:
                 results_job_name TEXT,
                 resumed_by_job_id TEXT,
                 github_dataset TEXT,
-                github_token_required INTEGER NOT NULL DEFAULT 0
+                github_token_required INTEGER NOT NULL DEFAULT 0,
+                provider_envs TEXT NOT NULL DEFAULT '[]',
+                provider_policy TEXT
             )"""
         )
         # Migrate columns when upgrading from an older schema.
@@ -656,6 +684,12 @@ class JobStore:
             )
         if "github_dataset" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN github_dataset TEXT")
+        if "provider_envs" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN provider_envs TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "provider_policy" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN provider_policy TEXT")
         if "github_token_required" not in columns:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN github_token_required INTEGER NOT NULL DEFAULT 0"
@@ -695,6 +729,8 @@ class JobStore:
         resume_parent_id: str | None = None,
         github_dataset: GitHubDataset | None = None,
         github_token_required: bool = False,
+        provider_envs: list[str] | None = None,
+        provider_policy: list[dict] | None = None,
     ) -> bool:
         """Insert a job, optionally claiming a failed checkpoint in the same transaction.
 
@@ -713,8 +749,8 @@ class JobStore:
                     return False
             conn.execute(
                 "INSERT INTO jobs "
-                "(job_id, job_name, agent, dataset, model_name, server_url, command, status, idempotency_key, results_job_name, github_dataset, github_token_required) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(job_id, job_name, agent, dataset, model_name, server_url, command, status, idempotency_key, results_job_name, github_dataset, github_token_required, provider_envs, provider_policy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     job_name,
@@ -728,6 +764,8 @@ class JobStore:
                     results_job_name or job_name,
                     github_dataset.model_dump_json() if github_dataset else None,
                     int(github_token_required),
+                    json.dumps(sorted(set(provider_envs or ()))),
+                    json.dumps(provider_policy) if provider_policy is not None else None,
                 ),
             )
             conn.commit()
@@ -1436,6 +1474,49 @@ async def _restore_jobs() -> bool:
         )
     return has_recoverable_nebius
 
+def _resume_provider_envs(row: dict, server_url: str | None) -> frozenset[str]:
+    """Reauthorize persisted provider credential names against current policy."""
+    try:
+        stored_value = json.loads(row.get("provider_envs") or "[]")
+        if not isinstance(stored_value, list) or not all(
+            isinstance(name, str) for name in stored_value
+        ):
+            raise ValueError("Stored provider credentials must be a list of names")
+        stored = frozenset(stored_value)
+        policy = (
+            json.loads(row["provider_policy"])
+            if row.get("provider_policy")
+            else None
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError("Stored provider metadata is not valid JSON") from exc
+    subagent_envs: set[str] = set()
+    if policy:
+        subagent_envs = set(validate_persisted_provider_policy(policy))
+    elif stored - {"OPENROUTER_API_KEY"}:
+        raise ValueError(
+            "Legacy job has stored provider credentials but no provider policy; "
+            "cannot reauthorize credential injection for resume"
+        )
+    if subagent_envs and not is_trusted_primary_endpoint(server_url):
+        raise ValueError(
+            "Operator-managed subagent credentials require a trusted primary "
+            "model endpoint; configure CAB_TRUSTED_PRIMARY_HOSTS or use a "
+            "credential-free reviewer"
+        )
+    required = set(subagent_envs)
+    if is_openrouter(server_url or ""):
+        required.add("OPENROUTER_API_KEY")
+    if not required <= ALLOWED_PROVIDER_API_KEY_ENVS:
+        raise ValueError("Stored provider credential set is not authorized")
+    if stored and stored != required:
+        raise ValueError(
+            "Stored provider credential set is no longer authorized; resubmit "
+            "the job"
+        )
+    return frozenset(required)
+
+
 async def _run_job(
     job_id: str,
     command: list[str],
@@ -1445,6 +1526,7 @@ async def _run_job(
     adopt_existing: bool = False,
     nebius_instance_name: str | None = None,
     queued_job: QueuedJob | None = None,
+    provider_envs: frozenset[str] | None = None,
 ):
     """Validate, run, and monitor an OpenShift Job."""
     if server_url:
@@ -1466,9 +1548,15 @@ async def _run_job(
         if not adopt_existing:
             is_resume = is_resume_command(command)
             if is_resume:
-                job_spec = oj._resume_job_spec(command[2])
+                job_spec = oj._resume_job_spec(
+                    command[2], provider_envs=provider_envs
+                )
             else:
-                job_spec = oj._job_spec(command, openrouter=openrouter)
+                job_spec = oj._job_spec(
+                    command,
+                    openrouter=openrouter,
+                    provider_envs=provider_envs,
+                )
             if queued_job and queued_job.github_dataset:
                 job_spec = oj.with_github_dataset(job_spec)
             await oj._run_oc_command(
@@ -1679,6 +1767,7 @@ async def _process_queued_job(queued: QueuedJob) -> None:
 
     model_config: ModelConfig | None = None
     nebius_instance_name: str | None = None
+    provider_envs: frozenset[str] | None = None
     try:
         row = job_store.get(job_id)
         if not row:
@@ -1731,6 +1820,66 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                     )
             await _retry_pause_finalize(job_id, oj)
             return
+
+        if not adopt_existing:
+            if is_resume_command(command):
+                try:
+                    provider_envs = _resume_provider_envs(row, server_url)
+                except ValueError as exc:
+                    job_store.update_status(
+                        job_id,
+                        JobStatus.FAILED,
+                        error=f"Credential authorization failed: {exc}",
+                    )
+                    return
+            else:
+                try:
+                    subagent_names = _provider_env_names(command)
+                    if subagent_names and not is_trusted_primary_endpoint(
+                        server_url
+                    ):
+                        raise ValueError(
+                            "Operator-managed subagent credentials require a "
+                            "trusted primary model endpoint; configure "
+                            "CAB_TRUSTED_PRIMARY_HOSTS or use a credential-free "
+                            "reviewer"
+                        )
+                except ValueError as exc:
+                    job_store.update_status(
+                        job_id,
+                        JobStatus.FAILED,
+                        error=f"Credential authorization failed: {exc}",
+                    )
+                    return
+                try:
+                    stored = json.loads(row.get("provider_envs") or "[]")
+                except json.JSONDecodeError:
+                    stored = None
+                if not isinstance(stored, list) or not all(
+                    isinstance(name, str) for name in stored
+                ):
+                    job_store.update_status(
+                        job_id,
+                        JobStatus.FAILED,
+                        error="Stored provider credentials are malformed",
+                    )
+                    return
+                if stored:
+                    if not set(stored) <= ALLOWED_PROVIDER_API_KEY_ENVS:
+                        job_store.update_status(
+                            job_id,
+                            JobStatus.FAILED,
+                            error=(
+                                "Stored provider credential set is not authorized"
+                            ),
+                        )
+                        return
+                    provider_envs = frozenset(stored)
+                else:
+                    required = set(_provider_env_names(command))
+                    if is_openrouter(server_url or ""):
+                        required.add("OPENROUTER_API_KEY")
+                    provider_envs = frozenset(required)
 
         if nebius_gpu_config is not None and not _nebius:
             job_store.update_status(
@@ -1793,7 +1942,10 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                     command = list(command)
                     # AWS also uses uv run: update URLs only after restoring the config.
                     parent_step = _build_parent_env_shell_step(py_job_dir)
-                    if parent_step in command[2]:
+                    if (
+                        parent_step in command[2]
+                        and "coding_agent_bench.resume verify" in command[2]
+                    ):
                         command[2] = command[2].replace(parent_step, parent_step + step, 1)
                     else:
                         # Queued/paused commands from an older image embed the old
@@ -1828,6 +1980,7 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                 openrouter=is_openrouter(server_url),
                 adopt_existing=adopt_existing,
                 nebius_instance_name=nebius_instance_name,
+                provider_envs=provider_envs,
                 **({"queued_job": queued} if queued.github_dataset else {}),
             )
         except InstancePreempted as e:
@@ -2252,14 +2405,44 @@ async def create_job(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    # Queue submitters are potentially untrusted. Enforce operator endpoint
-    # restrictions and credential-to-host binding at the API boundary. The local
-    # CLI keeps the permissive provider behavior.
+    # Queue submitters are potentially untrusted. Enforce operator endpoint,
+    # npm, and credential-to-host policy at the API boundary. The local CLI
+    # keeps the permissive provider behavior.
+    subagent_envs: frozenset[str] = frozenset()
+    provider_policy = None
     if req.subagent_providers:
         try:
-            validate_subagent_provider_policy(req.subagent_providers)
+            definitions = validate_subagent_provider_policy(req.subagent_providers)
+            subagent_envs = frozenset(
+                variable
+                for definition in definitions
+                for variable in definition.required_api_key_envs()
+            )
+            provider_policy = build_provider_policy(definitions)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+
+    # Operator-managed reviewer credentials share the agent environment with
+    # the primary model. Do not inject them when the primary endpoint is
+    # submitter-controlled; require an operator-trusted primary instead.
+    if subagent_envs:
+        try:
+            primary_trusted = is_trusted_primary_endpoint(req.server_url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if not primary_trusted:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Operator-managed subagent credentials require a trusted "
+                    "primary model endpoint; configure CAB_TRUSTED_PRIMARY_HOSTS "
+                    "or use a credential-free reviewer"
+                ),
+            )
+
+    provider_envs = set(subagent_envs)
+    if is_openrouter(req.server_url):
+        provider_envs.add("OPENROUTER_API_KEY")
 
     submitted_dataset = req.dataset
     if req.github_dataset:
@@ -2325,6 +2508,8 @@ async def create_job(
             idempotency_key=idempotency_key,
             github_dataset=req.github_dataset,
             github_token_required=token is not None,
+            provider_envs=sorted(provider_envs),
+            provider_policy=provider_policy,
         )
     except sqlite3.IntegrityError:
         # A concurrent retry may win the unique-key race between the lookup above
@@ -2498,6 +2683,11 @@ def _build_resume_shell_command(
     if server_url and _parse_nebius_url(server_url) is None and not is_openrouter(server_url):
         url_replace_step = _build_url_replace_shell_step(server_url, py_job_dir)
 
+    policy_check = shlex.join([
+        "uv", "run", "--no-sync", "--no-cache", "python", "-m",
+        "coding_agent_bench.resume", "verify", py_job_dir,
+    ])
+
     completion_check = shlex.join([
         "uv", "run", "--no-sync", "--no-cache", "python", "-m",
         "coding_agent_bench.resume", "complete", py_job_dir,
@@ -2531,6 +2721,7 @@ def _build_resume_shell_command(
         f" && {aws} s3 cp --recursive {results_uri} {job_dir}/"
         f"{_build_parent_env_shell_step(py_job_dir)}"
         f"{url_replace_step}"
+        f" && {policy_check}"
         f" && ({aws} s3api head-bucket --bucket results-staging >/dev/null 2>&1"
         f" || {aws} s3 mb s3://results-staging"
         f" || {aws} s3api head-bucket --bucket results-staging)"
@@ -2595,6 +2786,19 @@ async def resume_job(job_id: str, req: ResumeJobRequest = ResumeJobRequest(), re
     original_server_url = job_row.get("server_url", "")
     effective_server_url = req.server_url or original_server_url
 
+    # Reauthorize persisted credential names against the current operator policy.
+    try:
+        resume_provider_envs = _resume_provider_envs(
+            job_row, effective_server_url
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    resume_provider_policy = (
+        json.loads(job_row["provider_policy"])
+        if job_row.get("provider_policy")
+        else None
+    )
+
     # Validate nebius URLs the same way create_job does
     nebius_gpu_config = _parse_nebius_url(effective_server_url)
     if nebius_gpu_config is not None:
@@ -2648,6 +2852,8 @@ async def resume_job(job_id: str, req: ResumeJobRequest = ResumeJobRequest(), re
         results_job_name=original_job_name,
         github_dataset=source,
         github_token_required=github_token_required,
+        provider_envs=sorted(resume_provider_envs),
+        provider_policy=resume_provider_policy,
         **({"resume_parent_id": job_id} if claim_checkpoint else {}),
     )
     if claim_checkpoint and not inserted:

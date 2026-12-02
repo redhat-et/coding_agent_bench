@@ -307,7 +307,7 @@ def test_run_identity_ignores_only_provider_endpoint_changes(tmp_path):
     assert run_identity(tmp_path / "one") != run_identity(tmp_path / "limits")
 
 
-def test_local_primary_forwards_exact_reviewer_credential(monkeypatch, tmp_path):
+def test_local_primary_templates_reviewer_credential(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-credential-test")
     subagent = tmp_path / "reviewer.md"
     subagent.write_text(
@@ -332,7 +332,7 @@ def test_local_primary_forwards_exact_reviewer_credential(monkeypatch, tmp_path)
     )
 
     config = result.agent_kwargs["opencode_config"]
-    assert result.agent_env["OPENROUTER_API_KEY"] == "sk-or-credential-test"
+    assert result.agent_env["OPENROUTER_API_KEY"] == "${OPENROUTER_API_KEY}"
     assert config["provider"]["reviewer"]["options"]["apiKey"] == (
         "{env:OPENROUTER_API_KEY}"
     )
@@ -378,8 +378,8 @@ def test_nested_header_credentials_are_forwarded(monkeypatch):
         subagent_providers=[provider],
     )
 
-    assert result.agent_env["ANTHROPIC_AUTH_TOKEN"] == "anthropic-header-test"
-    assert result.agent_env["OPENAI_API_KEY"] == "openai-header-test"
+    assert result.agent_env["ANTHROPIC_AUTH_TOKEN"] == "${ANTHROPIC_AUTH_TOKEN}"
+    assert result.agent_env["OPENAI_API_KEY"] == "${OPENAI_API_KEY}"
     headers = result.agent_kwargs["opencode_config"]["provider"]["reviewer"][
         "options"
     ]["headers"]

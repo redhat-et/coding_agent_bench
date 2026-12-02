@@ -117,10 +117,10 @@ class FlowJob:
         self.pauses = []
         self.ready_waits = 0
 
-    def _job_spec(self, command, openrouter=False):
+    def _job_spec(self, command, openrouter=False, provider_envs=None):
         return {}
 
-    def _resume_job_spec(self, shell_command):
+    def _resume_job_spec(self, shell_command, provider_envs=None):
         return {}
 
     async def _run_oc_command(self, command, stdin_data=None):

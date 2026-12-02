@@ -674,6 +674,7 @@ def test_openrouter_credentials_are_not_embedded_in_opencode_metadata(monkeypatc
         "apiKey"
     ] == "{env:OPENROUTER_API_KEY}"
     assert fake_key not in json.dumps(result.agent_kwargs)
+    assert fake_key not in json.dumps(result.agent_env)
     assert fake_key not in result.agent_env["OPENCODE_CONFIG_CONTENT"]
     assert fake_key not in cmd_to_string(command)
     assert not any(fake_key in argument for argument in opencode_arguments)

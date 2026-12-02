@@ -205,12 +205,14 @@ class OpenCodeAgentConfig(AgentConfig):
             for provider in providers:
                 opencode_config["provider"][provider.name] = provider.config
             for variable in sorted(required_envs):
-                value = os.environ.get(variable)
-                if not value:
+                if not os.environ.get(variable):
                     raise ValueError(
                         f"OpenCode subagent provider requires {variable} to be set"
                     )
-                agent_env[variable] = value
+                # Harbor resolves ${VAR} from its process environment at agent
+                # creation. Keeping the value as a template prevents it from
+                # appearing in --ae arguments and persisted job metadata.
+                agent_env[variable] = "${" + variable + "}"
             opencode_config["agent"] = subagents_to_opencode_config(subagents)
             metadata = {
                 "definitions": [
@@ -228,7 +230,9 @@ class OpenCodeAgentConfig(AgentConfig):
             }
 
         if is_openrouter(server_url) and api_key:
-            agent_env[OPENROUTER_API_KEY_ENV] = api_key
+            agent_env[OPENROUTER_API_KEY_ENV] = (
+                "${" + OPENROUTER_API_KEY_ENV + "}"
+            )
         return AgentConfigResult(
             model=model, agent_env=agent_env, agent_kwargs=agent_kwargs
         )

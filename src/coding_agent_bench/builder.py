@@ -1,14 +1,18 @@
 from typing import Any, Literal
 from pathlib import Path
+import hashlib
 import json
 from enum import Enum
 import os
+import tempfile
 
 from coding_agent_bench.agents import get_agent_config
 from coding_agent_bench.subagents import (
+    SUBAGENT_POLICY_FILENAME,
     SUBAGENT_POLICY_INLINE_PREFIX,
     load_subagent_providers,
     materialize_inline_policy,
+    read_policy_payload,
 )
 
 
@@ -34,6 +38,70 @@ class HarborCommandBuilder:
     def __init__(self):
         """Initialize a builder rooted at the current process working directory."""
         self.jobs_dir = Path(os.getcwd()) / "jobs"
+
+    def _safe_job_path(self, job_name: str) -> Path:
+        """Return a job directory that cannot escape the jobs root."""
+        if (
+            not isinstance(job_name, str)
+            or not job_name.strip()
+            or job_name in {".", ".."}
+            or "\\" in job_name
+            or "\x00" in job_name
+            or Path(job_name).is_absolute()
+        ):
+            raise ValueError("Job name must be a relative path inside the jobs directory")
+        jobs_root = self.jobs_dir.resolve()
+        candidate = self.jobs_dir / job_name
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(jobs_root)
+        except ValueError as exc:
+            raise ValueError(
+                "Job name must stay inside the jobs directory"
+            ) from exc
+        if resolved == jobs_root:
+            raise ValueError("Job name must identify a job directory")
+        return candidate
+
+    def _persist_job_policy(self, source: str | Path, job_path: Path) -> tuple[Path, bool]:
+        """Persist the exact policy bytes in the job dir for artifact restore.
+
+        Returns ``(path, created)``. Existing identical content is reused;
+        different content is refused to avoid unintended overwrites.
+        """
+        _, payload = read_policy_payload(source)
+        job_path.mkdir(parents=True, exist_ok=True)
+        if job_path.is_symlink():
+            raise ValueError("Job directory must not be a symlink")
+        policy_path = job_path / SUBAGENT_POLICY_FILENAME
+        if policy_path.is_symlink():
+            raise ValueError("Policy path must not be a symlink")
+        if policy_path.exists():
+            if policy_path.read_bytes() != payload:
+                raise ValueError(
+                    "Job directory already contains a different subagent policy; "
+                    "choose a new --job-name"
+                )
+            return policy_path, False
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "wb", dir=job_path, prefix=".subagent-policy.", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, policy_path)
+        except Exception:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            raise
+        if hashlib.sha256(policy_path.read_bytes()).hexdigest() != hashlib.sha256(
+            payload
+        ).hexdigest():
+            policy_path.unlink(missing_ok=True)
+            raise ValueError("Persisted subagent policy failed hash verification")
+        return policy_path, True
 
     def _build_command(
         self,
@@ -186,6 +254,7 @@ class HarborCommandBuilder:
             raise ValueError(
                 "--subagent-policy and --subagent-provider require at least one --subagent"
             )
+        job_path = self._safe_job_path(job_name)
         if model_max_len is None:
             # Keep model-specific limits in the queue's ModelConfig registry rather
             # than requiring every caller to duplicate them in its request.
@@ -215,11 +284,34 @@ class HarborCommandBuilder:
             **kwargs,
         )
 
-        effective_subagent_policy = (
-            materialize_inline_policy(subagent_policy)
-            if subagent_policy is not None
-            else None
-        )
+        created_policy = False
+        if subagent_policy is None:
+            effective_subagent_policy = None
+        elif environment == "openshift":
+            # Resume runs `harbor jobs resume` against artifacts in the job dir;
+            # keeping the policy there lets S3 restore it with the rest of the job.
+            effective_subagent_policy, created_policy = self._persist_job_policy(
+                subagent_policy, job_path
+            )
+        else:
+            effective_subagent_policy = materialize_inline_policy(subagent_policy)
+        if environment == "openshift" and subagent_policy is not None:
+            metadata = (
+                (result.agent_kwargs or {})
+                .get("subagent_metadata", {})
+                .get("escalation_policy", {})
+                or {}
+            )
+            recorded = metadata.get("sha256")
+            persisted = hashlib.sha256(
+                effective_subagent_policy.read_bytes()
+            ).hexdigest()
+            if recorded != persisted:
+                if created_policy:
+                    effective_subagent_policy.unlink(missing_ok=True)
+                raise ValueError(
+                    "Subagent policy changed during job setup; retry the run"
+                )
         try:
             cmd = self._build_command(
                 agent=agent,
@@ -242,12 +334,13 @@ class HarborCommandBuilder:
                 extra_harbor_args=extra_harbor_args,
             )
         except Exception:
-            if (
+            if created_policy and effective_subagent_policy is not None:
+                effective_subagent_policy.unlink(missing_ok=True)
+            elif (
                 subagent_policy is not None
                 and str(subagent_policy).startswith(SUBAGENT_POLICY_INLINE_PREFIX)
             ):
                 effective_subagent_policy.unlink(missing_ok=True)
             raise
 
-        job_path = self.jobs_dir / job_name
         return cmd, job_path

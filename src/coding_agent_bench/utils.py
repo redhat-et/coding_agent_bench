@@ -79,6 +79,28 @@ RESERVED_AGENT_ENVS: frozenset[str] = frozenset(
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_CONFIG_DIR",
+        # Transport/TLS and code-loading knobs can redirect or intercept
+        # credential-bearing traffic or execute caller-supplied code.
+        "ALL_PROXY",
+        "BASH_ENV",
+        "CURL_CA_BUNDLE",
+        "ENV",
+        "GIT_SSL_NO_VERIFY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_OPTIONS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "all_proxy",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
     }
 )
 _AGENT_KWARG_FLAGS = frozenset({"--ak", "--agent-kwarg"})

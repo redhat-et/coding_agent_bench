@@ -17,6 +17,8 @@ from coding_agent_bench.subagents import (
 def clean_policy_env(monkeypatch):
     monkeypatch.delenv("CAB_PROVIDER_ALLOWED_HOSTS", raising=False)
     monkeypatch.delenv("CAB_PROVIDER_CREDENTIAL_HOSTS", raising=False)
+    monkeypatch.delenv("CAB_PROVIDER_ALLOWED_NPM_PACKAGES", raising=False)
+    monkeypatch.delenv("CAB_TRUSTED_PRIMARY_HOSTS", raising=False)
 
 
 @pytest.fixture
@@ -252,7 +254,10 @@ Review.
     assert "may only be sent to openrouter.ai" in exc_info.value.detail
 
 
-def test_create_job_allows_bound_provider_credential(queue, public_dns):
+def test_create_job_allows_bound_provider_credential(
+    queue, public_dns, monkeypatch
+):
+    monkeypatch.setenv("CAB_TRUSTED_PRIMARY_HOSTS", "model.example.com")
     request = api.CreateJobRequest(
         job_name="bound-provider",
         agent="opencode",

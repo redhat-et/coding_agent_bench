@@ -268,8 +268,29 @@ variables are bound to authorized provider hosts via
 defaults), and an unbound or unmapped credential is rejected. The queue API also
 rejects passthrough of CAB-owned Harbor options such as
 `--extra-instruction-path`/`--allow-agent-host` and reserved
-`--ak`/`--ae` configuration. Local CLI runs keep the permissive behavior for
-experimental environments. See `.env.example` for the queue settings.
+`--ak`/`--ae` configuration. Queue submissions also restrict provider npm
+packages to a configurable allowlist, and operator-managed reviewer credentials
+are only injected when the primary model endpoint is operator-trusted
+(OpenRouter, a Nebius placeholder, or an entry in `CAB_TRUSTED_PRIMARY_HOSTS`).
+Local CLI runs keep the permissive behavior for experimental environments. See
+`.env.example` for the queue settings.
+
+Credential values are never written to job metadata. The queue stores only the
+credential variable names a job requires and reauthorizes them on resume. The
+agent environment uses `${VARIABLE}` templates so Harbor resolves values from
+the pod environment at agent creation; generated OpenCode configuration uses
+`{env:VARIABLE}`. For remote/OpenShift jobs, escalation policies are persisted
+inside the job directory and verified against their recorded SHA-256 on resume.
+A resumed job also fails closed if a required credential is missing, an
+instruction file cannot be verified, or the restored provider graph no longer
+matches current operator policy. Local Docker runs keep temporary policy files.
+
+Reviewer credentials share the agent container environment with the primary
+agent, which the benchmark submitter can influence through the primary model
+server and prompts. Endpoint/credential binding prevents sending the credential
+to an unauthorized provider, but it does not isolate the value from the agent
+process. Treat operator-managed credentials as exposed to any code the job can
+run.
 
 Harbor records the OpenCode version, primary model, subagent names and models,
 definition SHA-256 hashes, provider source/configuration hashes, and

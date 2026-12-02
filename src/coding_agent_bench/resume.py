@@ -1,11 +1,20 @@
 """Prepare restored Harbor metadata consistently before resuming a job."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 from urllib.parse import urlsplit
+
+from coding_agent_bench.subagents import (
+    ALLOWED_PROVIDER_API_KEY_ENVS,
+    provider_policy_from_config,
+    required_provider_envs_for_config,
+    validate_persisted_provider_policy,
+    validate_primary_credential_binding,
+)
 
 
 def is_resume_command(command: list[str]) -> bool:
@@ -132,6 +141,152 @@ def _update_agent_endpoint(agent: dict, server_url: str) -> None:
             provider.setdefault("options", {})["baseURL"] = api_base
 
 
+def _agent_mapping(agent: dict, key: str) -> dict:
+    value = agent.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def verify_policy_hashes(job_dir: Path) -> None:
+    """Require restored instruction files to match recorded policy digests.
+
+    CAB persists escalation policies inside the job directory so they survive S3
+    restore. This check fails closed for missing files, paths outside the job
+    directory, missing hash metadata, and digest mismatches.
+    """
+    job_root = job_dir.resolve()
+    config = json.loads((job_dir / "config.json").read_text())
+    if not isinstance(config, dict):
+        raise ValueError("Harbor config.json must be an object")
+    paths: set[str] = set()
+    expected: set[str] = set()
+    for document in _config_documents(config):
+        raw_paths = document.get("extra_instruction_paths") or []
+        if isinstance(raw_paths, str):
+            raw_paths = [raw_paths]
+        if not isinstance(raw_paths, list):
+            raise ValueError("extra_instruction_paths must be a list")
+        for raw in raw_paths:
+            if isinstance(raw, str) and raw:
+                paths.add(raw)
+        for agent in _agents(document):
+            if not isinstance(agent, dict):
+                raise ValueError("Harbor agent entries must be objects")
+            metadata = _agent_mapping(agent, "kwargs").get("subagent_metadata")
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except json.JSONDecodeError:
+                    metadata = None
+            if not isinstance(metadata, dict):
+                continue
+            policy = metadata.get("escalation_policy")
+            if isinstance(policy, dict):
+                sha = policy.get("sha256")
+                if isinstance(sha, str) and sha:
+                    expected.add(sha)
+    if not paths and not expected:
+        return
+    if not paths:
+        raise ValueError(
+            "Configuration records a subagent policy hash but no instruction path"
+        )
+    if not expected:
+        raise ValueError(
+            "Restored instruction paths have no recorded subagent policy hash"
+        )
+    found: set[str] = set()
+    for raw in sorted(paths):
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = job_dir / path
+        resolved = path.resolve()
+        try:
+            resolved.relative_to(job_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Subagent policy path is outside the job directory: {raw}"
+            ) from exc
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Subagent policy file not found: {raw}")
+        found.add(hashlib.sha256(resolved.read_bytes()).hexdigest())
+    if expected - found:
+        raise ValueError(
+            "Restored subagent policy does not match its recorded hash"
+        )
+
+
+def verify_credential_envs(job_dir: Path) -> None:
+    """Require every credential named by the restored config to be available.
+
+    Values are never read or printed. This catches legacy jobs whose provider
+    credentials were not persisted/injected, before Harbor starts the agent.
+    """
+    config = json.loads((job_dir / "config.json").read_text())
+    if not isinstance(config, dict):
+        raise ValueError("Harbor config.json must be an object")
+    required: set[str] = set()
+    for document in _config_documents(config):
+        for agent in _agents(document):
+            if not isinstance(agent, dict):
+                raise ValueError("Harbor agent entries must be objects")
+            opencode_config = _agent_mapping(agent, "kwargs").get(
+                "opencode_config"
+            )
+            if opencode_config is not None:
+                required.update(
+                    required_provider_envs_for_config(opencode_config)
+                )
+            env_config = _agent_mapping(agent, "env").get(
+                "OPENCODE_CONFIG_CONTENT"
+            )
+            if env_config is not None:
+                required.update(
+                    required_provider_envs_for_config(env_config)
+                )
+    for variable in sorted(required):
+        if variable not in ALLOWED_PROVIDER_API_KEY_ENVS:
+            raise ValueError(
+                f"Provider credential {variable} is not authorized"
+            )
+        if not os.environ.get(variable):
+            raise ValueError(
+                f"Required provider credential {variable} is not available "
+                "in the resume environment"
+            )
+
+
+def verify_provider_policy(job_dir: Path) -> None:
+    """Reauthorize the restored provider graph against current operator policy.
+
+    The compact policy is derived from the artifact itself, so a config whose
+    provider host, npm package, or credential references drift from the
+    authorized policy fails before Harbor starts.
+    """
+    config = json.loads((job_dir / "config.json").read_text())
+    if not isinstance(config, dict):
+        raise ValueError("Harbor config.json must be an object")
+    for document in _config_documents(config):
+        for agent in _agents(document):
+            if not isinstance(agent, dict):
+                raise ValueError("Harbor agent entries must be objects")
+            opencode_config = _agent_mapping(agent, "kwargs").get(
+                "opencode_config"
+            )
+            if opencode_config is not None:
+                validate_primary_credential_binding(opencode_config)
+                validate_persisted_provider_policy(
+                    provider_policy_from_config(opencode_config)
+                )
+            env_config = _agent_mapping(agent, "env").get(
+                "OPENCODE_CONFIG_CONTENT"
+            )
+            if env_config is not None:
+                validate_primary_credential_binding(env_config)
+                validate_persisted_provider_policy(
+                    provider_policy_from_config(env_config)
+                )
+
+
 def _restore_agent_mounts(config: dict, server_url: str) -> None:
     """Let each registered agent recreate its own external bind-mounted files."""
     from coding_agent_bench.agents import AGENT_REGISTRY
@@ -193,7 +348,9 @@ def is_job_complete(job_dir: Path) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("parent", "endpoint", "complete"))
+    parser.add_argument(
+        "operation", choices=("parent", "endpoint", "complete", "verify")
+    )
     parser.add_argument("job_dir", type=Path)
     parser.add_argument("server_url", nargs="?")
     args = parser.parse_args()
@@ -201,6 +358,13 @@ def main() -> None:
         update_parent(args.job_dir, os.environ["HARBOR_PARENT"])
     elif args.operation == "complete":
         raise SystemExit(0 if is_job_complete(args.job_dir) else 1)
+    elif args.operation == "verify":
+        try:
+            verify_policy_hashes(args.job_dir)
+            verify_credential_envs(args.job_dir)
+            verify_provider_policy(args.job_dir)
+        except (OSError, TypeError, ValueError) as exc:
+            raise SystemExit(f"Resume verification failed: {exc}") from exc
     elif args.server_url is None:
         parser.error("endpoint requires server_url")
     else:

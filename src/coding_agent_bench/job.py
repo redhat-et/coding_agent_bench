@@ -11,7 +11,10 @@ from pydantic import SecretStr
 from coding_agent_bench.github_datasets import DATASET_ROOT, GitHubDataset
 
 from coding_agent_bench.preemption import PAUSE_REQUEST_PATH
-from coding_agent_bench.subagents import load_subagent_providers
+from coding_agent_bench.subagents import (
+    ALLOWED_PROVIDER_API_KEY_ENVS,
+    load_subagent_providers,
+)
 from coding_agent_bench.utils import storage_endpoint_url
 from coding_agent_bench import VERSION
 
@@ -27,8 +30,9 @@ def _job_image() -> str:
 logger = logging.getLogger(__name__)
 
 
-def _command_requires_openrouter(command: list[str]) -> bool:
-    """Read encoded subagent providers without exposing credentials."""
+def _provider_env_names(command: list[str]) -> frozenset[str]:
+    """Read encoded subagent provider credential names without their values."""
+    names: set[str] = set()
     for index, argument in enumerate(command):
         if argument == "--subagent-provider" and index + 1 < len(command):
             source = command[index + 1]
@@ -36,12 +40,53 @@ def _command_requires_openrouter(command: list[str]) -> bool:
             source = argument.split("=", 1)[1]
         else:
             continue
-        if any(
-            "OPENROUTER_API_KEY" in provider.required_api_key_envs()
-            for provider in load_subagent_providers([source])
-        ):
-            return True
-    return False
+        for provider in load_subagent_providers([source]):
+            names.update(provider.required_api_key_envs())
+    return frozenset(
+        name for name in names if name in ALLOWED_PROVIDER_API_KEY_ENVS
+    )
+
+
+def _command_requires_openrouter(command: list[str]) -> bool:
+    """Read encoded subagent providers without exposing credentials."""
+    return "OPENROUTER_API_KEY" in _provider_env_names(command)
+
+
+PROVIDER_POLICY_ENV_NAMES = (
+    "CAB_PROVIDER_ALLOWED_HOSTS",
+    "CAB_PROVIDER_CREDENTIAL_HOSTS",
+    "CAB_PROVIDER_ALLOWED_NPM_PACKAGES",
+)
+
+
+def _provider_policy_env_entries() -> list[dict]:
+    """Forward non-secret operator policy to the trusted worker pod."""
+    return [
+        {"name": name, "value": os.environ[name]}
+        for name in PROVIDER_POLICY_ENV_NAMES
+        if os.environ.get(name)
+    ]
+
+
+def _credential_env_entries(names) -> list[dict]:
+    """Build least-privilege secret references for explicitly requested keys."""
+    entries = []
+    for name in sorted(set(names or ())):
+        if name not in ALLOWED_PROVIDER_API_KEY_ENVS:
+            raise ValueError(f"Unsupported provider credential: {name}")
+        entries.append(
+            {
+                "name": name,
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "job-queue-secret",
+                        "key": name,
+                        "optional": True,
+                    }
+                },
+            }
+        )
+    return entries
 
 
 def _build_logged_shell_step(command: list[str], job_dir: str) -> str:
@@ -107,8 +152,18 @@ class OpenshiftJob:
         spec["spec"]["backoffLimit"] = 0
         return spec
 
-    def _resume_job_spec(self, shell_command: str) -> dict:
+    def _resume_job_spec(
+        self, shell_command: str, provider_envs=None
+    ) -> dict:
         """Build a pod spec for a resume job with a raw shell command."""
+        env = [
+            {"name": "HOME", "value": "/tmp"},
+            {"name": "HARBOR_PARENT", "value": self._pod_name},
+            {"name": "CAB_PAUSE_REQUEST_PATH", "value": PAUSE_REQUEST_PATH},
+            {"name": "STORAGE_ENDPOINT_URL", "value": storage_endpoint_url()},
+        ]
+        env.extend(_provider_policy_env_entries())
+        env.extend(_credential_env_entries(provider_envs))
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -128,12 +183,7 @@ class OpenshiftJob:
                                 "imagePullPolicy": "Always",
                                 "command": ["bash", "-c"],
                                 "args": [shell_command],
-                                "env": [
-                                    {"name": "HOME", "value": "/tmp"},
-                                    {"name": "HARBOR_PARENT", "value": self._pod_name},
-                                    {"name": "CAB_PAUSE_REQUEST_PATH", "value": PAUSE_REQUEST_PATH},
-                                    {"name": "STORAGE_ENDPOINT_URL", "value": storage_endpoint_url()},
-                                ],
+                                "env": env,
                                 "volumeMounts": [{"name": "jobs", "mountPath": "/app/jobs"}],
                                 "envFrom": [
                                     {"secretRef": {"name": "harbor-storage"}}
@@ -150,6 +200,7 @@ class OpenshiftJob:
         command: list[str],
         before_script: list[str] = None,
         openrouter: bool = False,
+        provider_envs=None,
     ) -> dict:
         """Build a benchmark pod that logs output and uploads results before exit."""
         # Queue pod names use the job UUID; artifacts use Harbor's --job-name.
@@ -163,27 +214,19 @@ class OpenshiftJob:
             ["uv", "run", "--no-sync", "--no-cache", *command],
             f"/app/jobs/{artifact_name}",
         )
-        # Only openrouter jobs need the OpenRouter key, so scope the secret to
-        # them rather than exposing it to every job pod.
+        # Inject only the credential names this job explicitly requires. Values
+        # come from the queue secret at pod start and never enter job metadata.
         env: list[dict] = [
             {"name": "HARBOR_PARENT", "value": self._pod_name},
             {"name": "CAB_PAUSE_REQUEST_PATH", "value": PAUSE_REQUEST_PATH},
             {"name": "STORAGE_ENDPOINT_URL", "value": storage_endpoint_url()},
         ]
-        openrouter = openrouter or _command_requires_openrouter(command)
+        required = set(provider_envs or ())
+        required.update(_provider_env_names(command))
         if openrouter:
-            env.append(
-                {
-                    "name": "OPENROUTER_API_KEY",
-                    "valueFrom": {
-                        "secretKeyRef": {
-                            "name": "job-queue-secret",
-                            "key": "OPENROUTER_API_KEY",
-                            "optional": True,
-                        }
-                    },
-                }
-            )
+            required.add("OPENROUTER_API_KEY")
+        env.extend(_provider_policy_env_entries())
+        env.extend(_credential_env_entries(required))
         volumes = [{"name": "jobs", "emptyDir": {}}]
         volume_mounts = [{"name": "jobs", "mountPath": "/app/jobs"}]
 

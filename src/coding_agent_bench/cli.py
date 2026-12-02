@@ -334,7 +334,9 @@ def run(
             # The pod's logging/upload wrapper must observe Harbor's failure status.
             raise typer.Exit(proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
         finally:
-            if materialized_policy_path is not None:
+            # Openshift policies are persisted artifacts for resume; Docker
+            # policies are temporary files created for the local Harbor run.
+            if materialized_policy_path is not None and environment != "openshift":
                 materialized_policy_path.unlink(missing_ok=True)
 
 
