@@ -162,7 +162,11 @@ Extensions > Apps Script and add a form-submit or time-driven trigger for
 
 **`job-queue-secret`** — shared with the job-queue Deployment. Keep `API_KEY`
 and queue-service or Nebius settings here. Poller-only settings belong in the
-separate `intake-poller-secret` described below.
+separate `intake-poller-secret` described below. Do **not** add provider or
+reviewer API keys: primary model keys are supplied per job through
+`X-Model-API-Key` and stored in a per-job Secret, and queue submissions reject
+operator-managed reviewer credentials. A dedicated reviewer-credential Secret
+and trusted-mode deployment are not part of this integration.
 
 | Key | Description |
 |-----|-------------|

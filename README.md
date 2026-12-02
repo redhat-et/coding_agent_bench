@@ -143,6 +143,31 @@ uv run coding-agent-bench run \
 
 If you want to see a preview of Harbor command that would be run for a given set of arguments without actually running the job, add the `--dry-run` flag.
 
+For an authenticated self-hosted OpenAI- or Anthropic-compatible server, provide
+the model key without placing it in shell history:
+
+```sh
+export MY_MODEL_KEY="<model-api-key>"
+uv run coding-agent-bench run \
+    --agent claude-code \
+    --dataset scale-ai/swe-bench-pro \
+    --model-name my-model \
+    --server-url https://my.server.url \
+    --api-key-env MY_MODEL_KEY
+```
+
+`--api-key <key>` is also supported, but is more likely to be exposed through
+shell history or process listings. Remote CLI runs and queue API jobs use a
+per-job OpenShift Secret; the key is not included in the persisted command or
+jobs database. OpenRouter uses the same per-job key flow.
+
+OpenRouter is configured as a normal model endpoint using its URL, for example
+`https://openrouter.ai/api`, together with `--api-key-env` or `--api-key`. The
+legacy `openrouter` server URL value is not supported. Claude Code uses
+OpenRouter's bearer-token authentication automatically when the endpoint
+hostname is `openrouter.ai`; other agents use their normal OpenAI-compatible
+configuration.
+
 > [!note]
 > Additional configuration options are available, use `uv run coding-agent-bench run --help` to see them.
 
@@ -196,20 +221,30 @@ Use the repeatable `--subagent` option. Subagents are intentionally supported
 only with `--agent opencode`; other harnesses reject the option.
 
 ```sh
-uv run coding-agent-bench run \
+CAB_MODEL_API_KEY=... uv run coding-agent-bench run \
     --agent opencode \
     --dataset swe-bench/swe-bench-verified \
     --model-name my-primary-model \
-    --server-url openrouter \
+    --server-url https://openrouter.ai/api \
+    --api-key-env CAB_MODEL_API_KEY \
     --subagent ./examples/opencode/reviewer-subagent.md
 ```
 
+The `openrouter` remote-name sentinel was removed. Supply the OpenRouter API
+base URL directly, and supply the primary model credential with `--api-key`,
+`--api-key-env`, or (for queue submissions) `X-Model-API-Key`. The request-scoped
+primary key is forwarded to OpenCode as `CAB_MODEL_API_KEY`; the shared
+`OPENROUTER_API_KEY` is no longer used as a primary credential.
+
 Edit `examples/opencode/reviewer-subagent.md` and replace
 `REPLACE_WITH_REVIEWER_MODEL_ID` with the reviewer model you want to evaluate.
-When the reviewer uses a provider other than the primary `vllm` provider, also
+When the reviewer uses a provider other than the active primary provider, also
 pass an OpenCode provider mapping. `examples/opencode/reviewer-provider.json`
 shows an independent OpenRouter reviewer endpoint, model, and context/output
-limits:
+limits. That example references an operator-managed credential
+(`OPENROUTER_API_KEY`) and is therefore suitable for trusted local CLI runs
+only; queue submissions may use only credential-free reviewers or the primary
+provider/model (see the support boundary below).
 
 ```sh
 uv run coding-agent-bench run \
@@ -237,7 +272,7 @@ uv run coding-agent-bench run \
     --agent opencode \
     --dataset swe-bench/swe-bench-verified \
     --model-name my-primary-model \
-    --server-url openrouter \
+    --server-url http://my-primary-server:8000 \
     --subagent ./examples/opencode/reviewer-subagent.md \
     --subagent-policy ./examples/opencode/reviewer-escalation-policy.md
 ```
@@ -246,18 +281,29 @@ The example policy asks the primary model to request review after repeated
 failed repairs, before finalizing complex changes, or when uncertainty remains.
 It does not force a review on every task.
 
-Provider credentials use OpenCode environment-variable interpolation. For an
-OpenRouter reviewer, set `OPENROUTER_API_KEY`; a primary local model plus an
-OpenRouter reviewer is supported, and remote OpenShift runs scope the
-OpenRouter secret to jobs that need it. Other cross-provider credentials must
-already be available in the execution environment because the initial
-integration does not add a generic per-provider secret store. Never place raw
-API keys in provider definitions.
-Generated OpenCode configuration uses environment-variable interpolation, and
-generated reports redact known credential values. Harbor's existing agent
-environment forwarding may still place the raw environment value in process
-arguments and lock artifacts, so credential isolation is not claimed beyond the
-OpenCode configuration and rendered reports.
+Provider definitions use OpenCode environment-variable interpolation and must
+never contain raw API keys. The primary model credential is request-scoped:
+`--api-key`/`--api-key-env` or `X-Model-API-Key` becomes a per-job Secret and
+`CAB_MODEL_API_KEY`; it is never taken from `OPENROUTER_API_KEY`, never treated
+as a reviewer credential, and never written to job metadata. Generated OpenCode
+configuration uses `{env:CAB_MODEL_API_KEY}` for the primary and
+`{env:VARIABLE}` for reviewer options; the agent environment uses `${VARIABLE}`
+templates so Harbor resolves values from the pod environment at agent creation.
+
+**Reviewer credential support boundary.** Two credential domains are kept
+separate:
+
+- *Primary model key* — request-scoped, per-job Secret, retained across pause,
+  fresh key required for manual resume, deleted on terminal cleanup.
+- *Operator-managed reviewer credentials* — **not supported for queue/API
+  submissions in this integration.** A queue submission whose reviewer provider
+  references any operator credential (for example `OPENROUTER_API_KEY`) fails
+  closed with a 400. This is intentional: benchmark task instructions are
+  untrusted and can read every variable in the task container. Credential-free
+  reviewers, and reviewers that use the primary provider/model, remain fully
+  supported for queue jobs. Trusted local CLI runs still resolve operator
+  credentials from the caller's environment; a request-scoped reviewer
+  credential path or broker is deferred.
 
 Queue/API submissions are validated more strictly than trusted local CLI runs.
 By default, subagent provider endpoints must be public HTTPS. Operators can set
@@ -267,30 +313,29 @@ variables are bound to authorized provider hosts via
 `CAB_PROVIDER_CREDENTIAL_HOSTS` (a JSON object; common public providers have
 defaults), and an unbound or unmapped credential is rejected. The queue API also
 rejects passthrough of CAB-owned Harbor options such as
-`--extra-instruction-path`/`--allow-agent-host` and reserved
-`--ak`/`--ae` configuration. Queue submissions also restrict provider npm
-packages to a configurable allowlist, and operator-managed reviewer credentials
-are only injected when the primary model endpoint is operator-trusted
-(OpenRouter, a Nebius placeholder, or an entry in `CAB_TRUSTED_PRIMARY_HOSTS`).
-Local CLI runs keep the permissive behavior for experimental environments. See
-`.env.example` for the queue settings.
+`--extra-instruction-path`/`--allow-agent-host`, reserved `--ak`/`--ae`
+configuration, and every primary/reviewer credential name (including
+`CAB_MODEL_API_KEY`); environment interpolation in passthrough options is
+rejected. Queue submissions also restrict provider npm packages to a
+configurable allowlist. Local CLI runs keep the permissive behavior for
+experimental environments. See `.env.example` for the queue settings.
 
 Credential values are never written to job metadata. The queue stores only the
-credential variable names a job requires and reauthorizes them on resume. The
-agent environment uses `${VARIABLE}` templates so Harbor resolves values from
-the pod environment at agent creation; generated OpenCode configuration uses
-`{env:VARIABLE}`. For remote/OpenShift jobs, escalation policies are persisted
-inside the job directory and verified against their recorded SHA-256 on resume.
-A resumed job also fails closed if a required credential is missing, an
-instruction file cannot be verified, or the restored provider graph no longer
-matches current operator policy. Local Docker runs keep temporary policy files.
+reviewer credential variable names a job requires, a non-secret provider policy
+record, and its canonical SHA-256 digest; it reauthorizes the policy against
+current operator settings on resume. The task pod receives only the request
+Secret reference and the per-job policy digest, never the global `CAB_*` policy
+allowlists. For remote/OpenShift jobs, escalation policies are persisted inside
+the job directory and verified against their recorded SHA-256 on resume. A
+resumed job fails closed if a required credential is missing, an instruction
+file cannot be verified, the restored provider graph does not match its
+authorized digest, or the policy is no longer authorized. Local Docker runs keep
+temporary policy files.
 
-Reviewer credentials share the agent container environment with the primary
-agent, which the benchmark submitter can influence through the primary model
-server and prompts. Endpoint/credential binding prevents sending the credential
-to an unauthorized provider, but it does not isolate the value from the agent
-process. Treat operator-managed credentials as exposed to any code the job can
-run.
+The primary key is visible to the agent, tools, and subprocesses while the task
+runs; per-job scope limits the blast radius. Operator reviewer credentials never
+enter an untrusted queue task container. Active workloads retain credentials
+until terminated, so revocation is not retroactive.
 
 Harbor records the OpenCode version, primary model, subagent names and models,
 definition SHA-256 hashes, provider source/configuration hashes, and
@@ -382,6 +427,23 @@ curl -X POST $JOB_QUEUE_URL/jobs \
     -H "Content-Type: application/json" \
     -H "X-API-Key: <your-api-key>"
 ```
+
+For an authenticated model endpoint, add the key as a request header. It is
+not part of the JSON request body:
+
+```sh
+curl -X POST $JOB_QUEUE_URL/jobs \
+    -d '{"job_name":"authenticated-test","agent":"pi","dataset":"swe-bench/swe-bench-verified","model_name":"qwen3.6-27b","server_url":"https://model.example.com","n_tasks":1}' \
+    -H "Content-Type: application/json" \
+    -H "X-API-Key: <your-api-key>" \
+    -H "X-Model-API-Key: <model-api-key>"
+```
+
+The queue stores only a boolean indicating that a model key was supplied. The
+key itself is held in memory and passed to the parent OpenShift Job through a
+short-lived, per-job Secret. If automatic Nebius recovery follows a successful
+preemption, it reuses that Secret. If the Secret is unavailable or recovery is
+exhausted, manual resume requires a fresh `X-Model-API-Key` header.
 
 ```json
 {
