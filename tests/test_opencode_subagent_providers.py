@@ -314,6 +314,41 @@ def test_run_identity_ignores_only_provider_endpoint_changes(tmp_path):
     assert run_identity(tmp_path / "one") != run_identity(tmp_path / "limits")
 
 
+def _write_primary_identity(path, endpoint):
+    path.mkdir(parents=True)
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "datasets": [{"name": "example/dataset"}],
+                "agents": [
+                    {
+                        "name": "opencode",
+                        "model_name": "vllm/primary-model",
+                        "kwargs": {
+                            "opencode_config": {
+                                "model": "vllm/primary-model",
+                                "provider": {
+                                    "vllm": {
+                                        "options": {"baseURL": endpoint},
+                                        "models": {"primary-model": {"name": "m"}},
+                                    }
+                                },
+                            }
+                        },
+                    }
+                ],
+            }
+        )
+    )
+
+
+def test_run_identity_ignores_primary_provider_endpoint_changes(tmp_path):
+    _write_primary_identity(tmp_path / "one", "https://one.example.com/v1")
+    _write_primary_identity(tmp_path / "two", "https://two.example.com/v1")
+
+    assert run_identity(tmp_path / "one") == run_identity(tmp_path / "two")
+
+
 def test_run_identity_distinguishes_primary_provider(tmp_path):
     _write_identity(tmp_path / "vllm", "https://one.example.com/v1")
     _write_identity(
