@@ -250,7 +250,11 @@ class HarborCommandBuilder:
         """
         if environment not in ["docker", "openshift"]:
             raise ValueError(f"Invalid environment: {environment}")
-        if (subagents or subagent_policy or subagent_providers) and agent != SupportedAgent.opencode:
+        if (
+            subagents
+            or subagent_policy is not None
+            or subagent_providers
+        ) and agent != SupportedAgent.opencode:
             raise ValueError("Subagents are only supported with --agent opencode")
         if (subagent_policy is not None or subagent_providers) and not subagents:
             raise ValueError(

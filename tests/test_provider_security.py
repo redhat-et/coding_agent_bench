@@ -19,7 +19,6 @@ def clean_policy_env(monkeypatch):
     monkeypatch.delenv("CAB_PROVIDER_ALLOWED_HOSTS", raising=False)
     monkeypatch.delenv("CAB_PROVIDER_CREDENTIAL_HOSTS", raising=False)
     monkeypatch.delenv("CAB_PROVIDER_ALLOWED_NPM_PACKAGES", raising=False)
-    monkeypatch.delenv("CAB_TRUSTED_PRIMARY_HOSTS", raising=False)
 
 
 @pytest.fixture
@@ -258,7 +257,6 @@ Review.
 def test_create_job_rejects_bound_operator_reviewer_credential(
     queue, public_dns, monkeypatch
 ):
-    monkeypatch.setenv("CAB_TRUSTED_PRIMARY_HOSTS", "model.example.com")
     request = api.CreateJobRequest(
         job_name="bound-provider",
         agent="opencode",
@@ -284,7 +282,7 @@ Review.
         asyncio.run(api.create_job(request))
 
     assert exc_info.value.status_code == 400
-    assert "Operator-managed reviewer credentials" in exc_info.value.detail
+    assert "Operator-managed subagent provider credentials" in exc_info.value.detail
     assert len(api._job_queue) == 0
 
 
@@ -312,5 +310,62 @@ Review.
 
     assert response.job_id
     assert len(api._job_queue) == 1
+    row = api.job_store.get(response.job_id)
+    assert json.loads(row["provider_envs"]) == []
+
+
+@pytest.mark.parametrize(
+    "role", ["implementer", "architect", "test-writer", "security-auditor"]
+)
+def test_create_job_rejects_operator_credentials_for_any_role(
+    queue, public_dns, role
+):
+    """Credential restrictions are role-agnostic, not reviewer-only."""
+    subagent = (
+        f"---\nname: {role}\ndescription: A {role} role\nmode: subagent\n"
+        f"model: {role}/strong-model\n---\nDo the {role} work.\n"
+    )
+    request = api.CreateJobRequest(
+        job_name=f"role-{role}",
+        agent="opencode",
+        dataset="example/dataset",
+        model_name="primary-model",
+        server_url="https://model.example.com",
+        subagents=[subagent],
+        subagent_providers=[provider(name=role)],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(api.create_job(request))
+
+    assert exc_info.value.status_code == 400
+    assert "Operator-managed subagent provider credentials" in exc_info.value.detail
+    assert len(api._job_queue) == 0
+
+
+@pytest.mark.parametrize(
+    "role", ["implementer", "architect", "test-writer", "research-agent"]
+)
+def test_create_job_allows_credential_free_provider_for_any_role(
+    queue, public_dns, role
+):
+    """A credential-free provider works for any subagent role, not just reviewers."""
+    subagent = (
+        f"---\nname: {role}\ndescription: A {role} role\nmode: subagent\n"
+        f"model: {role}/strong-model\n---\nDo the {role} work.\n"
+    )
+    request = api.CreateJobRequest(
+        job_name=f"cf-{role}",
+        agent="opencode",
+        dataset="example/dataset",
+        model_name="primary-model",
+        server_url="https://model.example.com",
+        subagents=[subagent],
+        subagent_providers=[provider(name=role, api_key=None)],
+    )
+
+    response = asyncio.run(api.create_job(request))
+
+    assert response.job_id
     row = api.job_store.get(response.job_id)
     assert json.loads(row["provider_envs"]) == []

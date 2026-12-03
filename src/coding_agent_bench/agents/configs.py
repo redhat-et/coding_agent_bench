@@ -199,6 +199,11 @@ class OpenCodeAgentConfig(AgentConfig):
         }
 
         subagents = load_subagent_definitions(kwargs.get("subagents"))
+        subagent_policy = kwargs.get("subagent_policy")
+        if subagent_policy is not None and not subagents:
+            raise ValueError(
+                "OpenCode subagent policy requires at least one subagent"
+            )
         providers = load_subagent_providers(
             kwargs.get("subagent_providers"),
             primary_provider_id=provider_id,
@@ -238,10 +243,8 @@ class OpenCodeAgentConfig(AgentConfig):
                 ],
                 "providers": [provider.to_metadata() for provider in providers],
             }
-            if kwargs.get("subagent_policy") is not None:
-                metadata["escalation_policy"] = policy_metadata(
-                    kwargs["subagent_policy"]
-                )
+            if subagent_policy is not None:
+                metadata["escalation_policy"] = policy_metadata(subagent_policy)
             agent_kwargs = {
                 "opencode_config": json.dumps(opencode_config),
                 "subagent_metadata": metadata,

@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 MODEL_API_KEY_ENV = "CAB_MODEL_API_KEY"
 BEARER_AUTH_HEADER = "Authorization"
 ANTHROPIC_AUTH_HEADER = "x-api-key"
-# Reviewer-provider credential name only. Unlike the removed sentinel, this
+# Subagent-provider credential name only. Unlike the removed sentinel, this
 # constant never implies that OpenRouter is selected by server_url.
 OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
 

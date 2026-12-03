@@ -35,7 +35,14 @@ SENSITIVE_JSON_KEYS = SENSITIVE_ENV_KEYS | {
     "apiKey",
     "Authorization",
     "X-API-Key",
+    "X-Auth",
 }
+# Display-only policy: env/command output can contain arbitrary customer key
+# names, so redact anything that looks credential-bearing. This is deliberately
+# broader than the exact JSON keys used for structured report redaction.
+_SENSITIVE_DISPLAY_KEY_RE = re.compile(
+    r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE
+)
 # Keep policy explicit and small. Harbor options are otherwise forwarded
 # dynamically; add a flag name here only when CAB must prevent passthrough.
 BLOCKED_HARBOR_FLAGS: frozenset[str] = frozenset(
@@ -109,7 +116,7 @@ RESERVED_AGENT_ENVS: frozenset[str] = (
             "no_proxy",
         }
     )
-    # Reserve every reviewer credential name so queue passthrough cannot alias
+    # Reserve every subagent provider credential name so queue passthrough cannot alias
     # operator material into the task environment or the primary key slot.
     | ALLOWED_PROVIDER_API_KEY_ENVS
 )
@@ -130,14 +137,38 @@ def cmd_to_string(cmd: list[str]):
 
 
 def _is_sensitive_key(key: str) -> bool:
-    return key in SENSITIVE_ENV_KEYS or key.lower() in {"apikey", "api_key"}
+    """Exact/case-insensitive known credential key for structured redaction."""
+    if key in SENSITIVE_JSON_KEYS or key.upper() in SENSITIVE_ENV_KEYS:
+        return True
+    normalized = key.lower().replace("-", "_")
+    return normalized in {
+        "apikey",
+        "api_key",
+        "authorization",
+        "x_api_key",
+        "x_auth",
+        "token",
+        "access_token",
+        "auth_token",
+        "id_token",
+        "refresh_token",
+        "secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+
+
+def _is_sensitive_display_key(key: str) -> bool:
+    """Broader display-only policy for commands and environment exports."""
+    return _is_sensitive_key(key) or bool(_SENSITIVE_DISPLAY_KEY_RE.search(key))
 
 
 def _redact_command_argument(argument: str) -> str:
     if "=" not in argument:
         return argument
     key, value = argument.split("=", 1)
-    if _is_sensitive_key(key):
+    if _is_sensitive_display_key(key):
         return f"{key}=<redacted>"
     if key in {"OPENCODE_CONFIG_CONTENT", "opencode_config"}:
         sensitive_keys = "|".join(
@@ -287,5 +318,17 @@ def validate_extra_harbor_flags(
 
 
 def envs_to_export_lines(envs: dict[str, str]) -> str:
-    """Format env vars as `export KEY=VALUE` lines, for display purposes only."""
-    return "\n".join(f"export {key}={shlex.quote(value)}" for key, value in envs.items())
+    """Format env vars as display-only `export KEY=VALUE` lines.
+
+    Values under credential-like names are redacted; non-sensitive experimental
+    variables remain visible.
+    """
+    return "\n".join(
+        f"export {key}="
+        + (
+            "<redacted>"
+            if _is_sensitive_display_key(key)
+            else shlex.quote(value)
+        )
+        for key, value in envs.items()
+    )

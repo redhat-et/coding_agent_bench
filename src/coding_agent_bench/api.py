@@ -1564,11 +1564,11 @@ def _stored_provider_policy(row: dict) -> tuple[frozenset[str], list | None]:
 def _authorize_provider_policy(
     row: dict, server_url: str | None
 ) -> list | None:
-    """Reauthorize the persisted reviewer graph against current operator policy.
+    """Reauthorize the persisted subagent provider graph against current operator policy.
 
     Queue-side current-policy validation happens here, with the operator's
     environment available. The task pod later verifies only the per-job policy
-    digest. Operator-managed reviewer credentials are rejected because this
+    digest. Operator-managed subagent provider credentials are rejected because this
     integration deliberately does not inject them into untrusted task pods.
     """
     stored, policy = _stored_provider_policy(row)
@@ -1585,8 +1585,8 @@ def _authorize_provider_policy(
     )
     if required:
         raise ValueError(
-            "Operator-managed reviewer credentials are not supported for queue "
-            "jobs; use a credential-free reviewer or the primary model"
+            "Operator-managed subagent provider credentials are not supported for queue "
+            "jobs; use a credential-free subagent provider or the primary model"
         )
     if stored != frozenset(required):
         raise ValueError(
@@ -1931,14 +1931,14 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                     error="Model API credential is unavailable; submit a new job with a fresh key",
                 )
                 return
-        # Reauthorize the reviewer provider graph before any paused-recovery
+        # Reauthorize the subagent provider graph before any paused-recovery
         # side effect or pod creation. The task pod later verifies only the
         # per-job policy digest, never the global operator policy.
         try:
             _authorize_provider_policy(row, server_url)
             if _provider_env_names(command):
                 raise ValueError(
-                    "Operator-managed reviewer credentials are not supported "
+                    "Operator-managed subagent provider credentials are not supported "
                     "for queue jobs"
                 )
         except ValueError as exc:
@@ -2553,22 +2553,22 @@ async def create_job(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
-    # Operator-managed reviewer credentials must never enter an untrusted task
+    # Operator-managed subagent provider credentials must never enter an untrusted task
     # container: benchmark instructions can read the whole process environment.
-    # Credential-free reviewers and the request-scoped primary key remain
-    # supported; operator-credential reviewers fail closed.
+    # Credential-free subagent providers and the request-scoped primary key remain
+    # supported; operator-credential subagent providers fail closed.
     if subagent_envs:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Operator-managed reviewer credentials are not supported for "
+                "Operator-managed subagent provider credentials are not supported for "
                 "queue jobs: "
                 + ", ".join(sorted(subagent_envs))
-                + ". Use a credential-free reviewer or the primary model."
+                + ". Use a credential-free subagent provider or the primary model."
             ),
         )
 
-    # Queue jobs never forward operator reviewer credentials; the request
+    # Queue jobs never forward operator subagent provider credentials; the request
     # supplies at most the per-job primary key via X-Model-API-Key.
     provider_envs: set[str] = set()
     provider_policy_sha = (
@@ -2927,7 +2927,7 @@ async def resume_job(job_id: str, req: ResumeJobRequest = ResumeJobRequest(), re
     original_server_url = job_row.get("server_url", "")
     effective_server_url = req.server_url or original_server_url
 
-    # Reauthorize the persisted reviewer graph against the current operator
+    # Reauthorize the persisted subagent provider graph against the current operator
     # policy before the resume pod is created.
     try:
         resume_provider_policy = _authorize_provider_policy(

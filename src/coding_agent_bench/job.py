@@ -49,18 +49,18 @@ def _provider_env_names(command: list[str]) -> frozenset[str]:
     )
 
 
-def _ensure_no_operator_reviewer_credentials(provider_envs) -> None:
-    """Fail closed instead of injecting operator reviewer credentials.
+def _ensure_no_operator_provider_credentials(provider_envs) -> None:
+    """Fail closed instead of injecting operator subagent provider credentials.
 
-    Operator-managed reviewer credentials are not permitted in queue task
+    Operator-managed subagent provider credentials are not permitted in queue task
     containers: the benchmark task is untrusted code and can read any variable
-    in its environment. Credential-free reviewers and the request-scoped
+    in its environment. Credential-free subagent providers and the request-scoped
     primary key remain supported.
     """
     names = sorted(set(provider_envs or ()))
     if names:
         raise ValueError(
-            "Operator-managed reviewer credentials cannot be injected into a "
+            "Operator-managed subagent provider credentials cannot be injected into a "
             "task pod: " + ", ".join(names)
         )
 
@@ -196,7 +196,7 @@ class OpenshiftJob:
         provider_policy_sha256: str | None = None,
     ) -> dict:
         """Build a pod spec for a resume job with a raw shell command."""
-        _ensure_no_operator_reviewer_credentials(provider_envs)
+        _ensure_no_operator_provider_credentials(provider_envs)
         env = [
             {"name": "HOME", "value": "/tmp"},
             {"name": "HARBOR_PARENT", "value": self._pod_name},
@@ -253,7 +253,7 @@ class OpenshiftJob:
         provider_policy_sha256: str | None = None,
     ) -> dict:
         """Build a benchmark pod that logs output and uploads results before exit."""
-        _ensure_no_operator_reviewer_credentials(provider_envs)
+        _ensure_no_operator_provider_credentials(provider_envs)
         # Queue pod names use the job UUID; artifacts use Harbor's --job-name.
         artifact_name = self._job_name
         for index, arg in enumerate(command):

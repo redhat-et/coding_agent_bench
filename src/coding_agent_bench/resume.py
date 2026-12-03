@@ -250,7 +250,14 @@ def verify_policy_hashes(job_dir: Path) -> None:
         if not resolved.is_file():
             raise FileNotFoundError(f"Subagent policy file not found: {raw}")
         found.add(hashlib.sha256(resolved.read_bytes()).hexdigest())
-    if expected - found:
+    unauthorized = found - expected
+    missing = expected - found
+    if unauthorized and len(paths) > len(expected):
+        raise ValueError(
+            "Restored instruction file is not authorized by recorded policy "
+            "metadata"
+        )
+    if missing or unauthorized:
         raise ValueError(
             "Restored subagent policy does not match its recorded hash"
         )
@@ -281,7 +288,7 @@ def verify_credential_envs(job_dir: Path) -> None:
     """Require every credential named by the restored config to be available.
 
     Values are never read or printed. The request-scoped primary credential
-    ``CAB_MODEL_API_KEY`` is recognized separately from operator reviewer
+    ``CAB_MODEL_API_KEY`` is recognized separately from operator subagent provider
     credentials. This catches legacy jobs whose provider credentials were not
     persisted/injected, before Harbor starts the agent.
     """
@@ -308,7 +315,7 @@ def verify_provider_policy(job_dir: Path) -> None:
 
     The queue validates the current operator policy before the pod starts; the
     pod only receives the per-job authorization digest, never the global
-    allowlists. A restored config whose reviewer provider graph differs from the
+    allowlists. A restored config whose subagent provider graph differs from the
     digest authorized at submission fails closed.
     """
     config = json.loads((job_dir / "config.json").read_text())
@@ -327,7 +334,7 @@ def verify_provider_policy(job_dir: Path) -> None:
         if policy:
             observed.add(provider_policy_sha256(policy))
     if expected:
-        # Every restored carrier that declares a reviewer graph must match the
+        # Every restored carrier that declares a subagent provider graph must match the
         # single digest authorized at submission.
         if observed != {expected}:
             raise ValueError(

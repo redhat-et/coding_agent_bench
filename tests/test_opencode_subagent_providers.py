@@ -219,7 +219,7 @@ def test_remote_provider_is_encoded_and_operator_secret_is_not_injected(inputs):
         "spec"
     ]["containers"][0]["env"]
     names = [item["name"] for item in env]
-    # Operator reviewer credentials are never forwarded into the task pod.
+    # Operator subagent provider credentials are never forwarded into the task pod.
     assert "OPENROUTER_API_KEY" not in names
     assert shlex.join(command) in OpenshiftJob("provider-test")._job_spec(command)[
         "spec"
@@ -724,6 +724,7 @@ def test_empty_subagent_policy_is_rejected_by_api(policy):
         )
 
 
+
 def test_multiple_providers_are_all_configured(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
     provider = {
@@ -805,3 +806,15 @@ def test_api_create_and_list_responses_redact_credentials():
     assert "anthropic-secret" not in listed.command
     assert "nested-secret" not in listed.command
     assert "header-secret" not in listed.command
+
+
+def test_configure_rejects_subagent_policy_without_subagent():
+    """The config layer must not silently drop an explicit subagent policy."""
+    with pytest.raises(
+        ValueError, match="subagent policy requires at least one subagent"
+    ):
+        OpenCodeAgentConfig().configure(
+            model_name="primary-model",
+            server_url="http://primary:8000",
+            subagent_policy="# Use subagents selectively.\n",
+        )

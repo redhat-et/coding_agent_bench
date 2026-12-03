@@ -20,7 +20,6 @@ from coding_agent_bench.job import OpenshiftJob, _provider_env_names
 from coding_agent_bench.subagents import (
     inline_policy_argument,
     inline_provider_argument,
-    is_trusted_primary_endpoint,
     load_subagent_providers,
     provider_policy_from_config,
     provider_policy_sha256,
@@ -99,7 +98,6 @@ def clean_env(monkeypatch):
         "CAB_PROVIDER_ALLOWED_HOSTS",
         "CAB_PROVIDER_CREDENTIAL_HOSTS",
         "CAB_PROVIDER_ALLOWED_NPM_PACKAGES",
-        "CAB_TRUSTED_PRIMARY_HOSTS",
         "OPENROUTER_API_KEY",
         "OPENAI_API_KEY",
     ):
@@ -178,7 +176,7 @@ def test_job_spec_injects_no_operator_reviewer_credentials():
 
 
 def test_job_spec_fails_closed_for_operator_reviewer_credentials():
-    # Operator-managed reviewer credentials are never injected into the task
+    # Operator-managed subagent provider credentials are never injected into the task
     # container; they fail closed instead of silently disappearing.
     with pytest.raises(ValueError, match="cannot be injected"):
         OpenshiftJob("job")._job_spec(
@@ -434,7 +432,7 @@ def test_process_queued_job_rejects_operator_reviewer_credentials(
     assert not called
     row = api.job_store.get("new-job")
     assert row["status"] == "failed"
-    assert "Operator-managed reviewer credentials" in (row["error"] or "")
+    assert "Operator-managed subagent provider credentials" in (row["error"] or "")
 
 
 def test_process_queued_job_fails_closed_when_resume_reauthorization_fails(
@@ -470,7 +468,7 @@ def test_process_queued_job_fails_closed_when_resume_reauthorization_fails(
     assert not called
     row = api.job_store.get("resume-job")
     assert row["status"] == "failed"
-    assert "Operator-managed reviewer credentials" in (row["error"] or "")
+    assert "Operator-managed subagent provider credentials" in (row["error"] or "")
 
 
 def _insert_paused_job(
@@ -537,7 +535,7 @@ def test_resume_endpoint_rejects_operator_reviewer_credentials(queue):
         asyncio.run(api.resume_job("paused-job"))
 
     assert exc_info.value.status_code == 400
-    assert "Operator-managed reviewer credentials" in exc_info.value.detail
+    assert "Operator-managed subagent provider credentials" in exc_info.value.detail
     assert api.job_store.get("paused-job")["status"] == "paused"
 
 
@@ -551,7 +549,7 @@ def test_create_job_rejects_operator_reviewer_credentials(
         asyncio.run(api.create_job(request))
 
     assert exc_info.value.status_code == 400
-    assert "Operator-managed reviewer credentials" in exc_info.value.detail
+    assert "Operator-managed subagent provider credentials" in exc_info.value.detail
 
 
 def test_create_job_allows_credential_free_provider_with_untrusted_primary(
@@ -599,7 +597,7 @@ def test_resume_provider_envs_rejects_operator_reviewer_credentials():
         "server_url": "https://model.example.com",
     }
 
-    with pytest.raises(ValueError, match="Operator-managed reviewer credentials"):
+    with pytest.raises(ValueError, match="Operator-managed subagent provider credentials"):
         api._resume_provider_envs(row, "https://model.example.com")
 
 
@@ -1184,17 +1182,6 @@ def test_strict_rejects_unsafe_agent_environment_passthrough():
     )
 
 
-def test_trusted_primary_hosts_policy(monkeypatch):
-    # URL-based OpenRouter is operator-controlled; the removed sentinel is not.
-    assert is_trusted_primary_endpoint("https://openrouter.ai/api")
-    assert not is_trusted_primary_endpoint("openrouter")
-    assert is_trusted_primary_endpoint("nebius-h200")
-    assert not is_trusted_primary_endpoint("https://model.example.com")
-
-    monkeypatch.setenv("CAB_TRUSTED_PRIMARY_HOSTS", "model.example.com")
-    assert is_trusted_primary_endpoint("https://model.example.com")
-
-
 def test_create_job_rejects_path_like_job_name():
     with pytest.raises(ValidationError, match="single relative path component"):
         api.CreateJobRequest(
@@ -1204,3 +1191,59 @@ def test_create_job_rejects_path_like_job_name():
             model_name="primary-model",
             server_url="http://primary:8000",
         )
+
+
+def _policy_config_with_paths(job_dir: Path, paths: list[Path], sha: str | None) -> None:
+    config = {
+        "extra_instruction_paths": [str(path) for path in paths],
+        "agents": [
+            {
+                "name": "opencode",
+                "kwargs": {
+                    "subagent_metadata": {
+                        "escalation_policy": {"sha256": sha}
+                    }
+                },
+            }
+        ],
+    }
+    (job_dir / "config.json").write_text(json.dumps(config))
+
+
+def test_verify_policy_hashes_accepts_authorized_instruction_file(tmp_path):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    policy = job_dir / "subagent-policy.md"
+    policy.write_text("policy\n")
+    sha = hashlib.sha256(policy.read_bytes()).hexdigest()
+    _policy_config_with_paths(job_dir, [policy], sha)
+
+    resume_module.verify_policy_hashes(job_dir)
+
+
+def test_verify_policy_hashes_rejects_injected_extra_instruction_file(tmp_path):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    policy = job_dir / "subagent-policy.md"
+    policy.write_text("policy\n")
+    injected = job_dir / "injected.md"
+    injected.write_text("unauthorized instructions\n")
+    sha = hashlib.sha256(policy.read_bytes()).hexdigest()
+    _policy_config_with_paths(job_dir, [policy, injected], sha)
+
+    with pytest.raises(
+        ValueError, match="not authorized by recorded policy metadata"
+    ):
+        resume_module.verify_policy_hashes(job_dir)
+
+
+def test_verify_policy_hashes_tolerates_duplicate_authorized_path(tmp_path):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    policy = job_dir / "subagent-policy.md"
+    policy.write_text("policy\n")
+    sha = hashlib.sha256(policy.read_bytes()).hexdigest()
+    # Duplicate entries collapse to a single authorized path; no false rejection.
+    _policy_config_with_paths(job_dir, [policy, policy], sha)
+
+    resume_module.verify_policy_hashes(job_dir)

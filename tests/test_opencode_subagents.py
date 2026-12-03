@@ -488,6 +488,59 @@ def test_remote_policy_temp_file_is_cleaned_when_command_construction_fails(
     assert not materialized_paths[0].exists()
 
 
+def test_cli_rejects_empty_policy_with_subagent(tmp_path):
+    from typer.testing import CliRunner
+
+    subagent = write_subagent(tmp_path / "reviewer.md")
+    result = CliRunner(env={"COLUMNS": "240"}).invoke(
+        app,
+        [
+            "run",
+            "--agent",
+            "opencode",
+            "--dataset",
+            "example/dataset",
+            "--model-name",
+            "primary-model",
+            "--server-url",
+            "http://vllm:8000",
+            "--subagent",
+            str(subagent),
+            "--subagent-policy",
+            "opencode-subagent-policy:",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "must not be empty" in plain_cli_output(result.output)
+
+
+def test_cli_rejects_empty_policy_without_subagent():
+    from typer.testing import CliRunner
+
+    result = CliRunner(env={"COLUMNS": "240"}).invoke(
+        app,
+        [
+            "run",
+            "--agent",
+            "opencode",
+            "--dataset",
+            "example/dataset",
+            "--model-name",
+            "primary-model",
+            "--server-url",
+            "http://vllm:8000",
+            "--subagent-policy",
+            "opencode-subagent-policy:",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "require at least one --subagent" in plain_cli_output(result.output)
+
+
 def test_cli_rejects_policy_without_subagent():
     from typer.testing import CliRunner
 

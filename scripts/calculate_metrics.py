@@ -745,6 +745,13 @@ def _subagent_report_section(agent_config: dict, n_runs: int = 1) -> str:
             f"- **{definition.get('name', 'unknown')}:** {model} "
             f"(sha256 `{definition.get('markdown_sha256', 'unknown')}`)"
         )
+    for provider in metadata.get("providers", []):
+        lines.append(
+            f"- **Provider `{provider.get('name', 'unknown')}`:** "
+            f"source sha256 `{provider.get('sha256', 'unknown')}`, "
+            f"configuration sha256 "
+            f"`{provider.get('configuration_sha256', 'unknown')}`"
+        )
     policy = metadata.get("escalation_policy")
     if policy:
         lines.append(

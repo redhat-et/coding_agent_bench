@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from coding_agent_bench.providers import MODEL_API_KEY_ENV, is_openrouter
+from coding_agent_bench.providers import MODEL_API_KEY_ENV
 
 
 SUBAGENT_INLINE_PREFIX = "opencode-subagent:"
@@ -80,7 +80,6 @@ ALLOWED_PROVIDER_API_KEY_ENVS = frozenset(
 PROVIDER_ALLOWED_HOSTS_ENV = "CAB_PROVIDER_ALLOWED_HOSTS"
 PROVIDER_CREDENTIAL_HOSTS_ENV = "CAB_PROVIDER_CREDENTIAL_HOSTS"
 PROVIDER_ALLOWED_NPM_ENV = "CAB_PROVIDER_ALLOWED_NPM_PACKAGES"
-TRUSTED_PRIMARY_HOSTS_ENV = "CAB_TRUSTED_PRIMARY_HOSTS"
 # Strict/queue mode only installs known OpenCode provider packages. Operators
 # can override this list explicitly.
 DEFAULT_PROVIDER_NPM_PACKAGES = frozenset(
@@ -292,36 +291,6 @@ def _operator_hosts(
 def _provider_allowed_hosts() -> tuple[tuple[str, int | None], ...] | None:
     """Return the operator endpoint allowlist, or None for public-HTTPS policy."""
     return _operator_hosts(PROVIDER_ALLOWED_HOSTS_ENV)
-
-
-def _trusted_primary_hosts() -> tuple[tuple[str, int | None], ...] | None:
-    """Return operator-approved primary model-server hosts, or None."""
-    return _operator_hosts(TRUSTED_PRIMARY_HOSTS_ENV)
-
-
-def is_trusted_primary_endpoint(server_url: str | None) -> bool:
-    """Whether operator-managed credentials may be injected for this primary.
-
-    OpenRouter and Nebius placeholders are operator-controlled. Other primary
-    endpoints must be explicitly listed in CAB_TRUSTED_PRIMARY_HOSTS.
-    """
-    if not isinstance(server_url, str) or not server_url.strip():
-        return False
-    if is_openrouter(server_url):
-        return True
-    if server_url.lower().startswith("nebius-"):
-        return True
-    try:
-        parsed = urlsplit(server_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
-        port = parsed.port
-    except ValueError:
-        return False
-    entries = _trusted_primary_hosts()
-    if entries is None:
-        return False
-    return _host_allowed(parsed.hostname, parsed.scheme, port, entries)
 
 
 def _provider_npm_packages() -> frozenset[str]:
@@ -741,7 +710,7 @@ def validate_subagent_provider_document(
     """Validate an OpenCode provider mapping without embedding credentials.
 
     ``primary_provider_id`` is the active primary provider id; it is reserved
-    so a reviewer provider cannot overwrite the primary endpoint. ``strict``
+    so a subagent provider cannot overwrite the primary endpoint. ``strict``
     enforces queue/API endpoint and credential-host policy; the document is
     deep-copied so caller-owned request data is never mutated.
     """
@@ -789,7 +758,7 @@ def validate_subagent_provider_document(
         if MODEL_API_KEY_ENV in required_envs:
             raise ValueError(
                 f"OpenCode provider {name!r} may not reference the primary "
-                f"credential {MODEL_API_KEY_ENV}; reviewer providers must be "
+                f"credential {MODEL_API_KEY_ENV}; subagent providers must be "
                 "credential-free or use an operator-managed credential"
             )
         if strict:
@@ -1009,7 +978,7 @@ def validate_primary_credential_binding(
 
     The request-scoped ``CAB_MODEL_API_KEY`` is intentionally exempt: it is
     bound to the submitted primary endpoint by the request, not by the
-    reviewer credential-host policy.
+    subagent provider credential-host policy.
     """
     if isinstance(opencode_config, str):
         try:
@@ -1163,7 +1132,7 @@ def validate_persisted_provider_policy(
             if variable == MODEL_API_KEY_ENV:
                 raise ValueError(
                     "Stored provider policy may not treat the primary credential "
-                    f"{MODEL_API_KEY_ENV} as a reviewer credential"
+                    f"{MODEL_API_KEY_ENV} as a subagent provider credential"
                 )
             _checked_provider_env(None, variable)
             _validate_credential_hosts(
