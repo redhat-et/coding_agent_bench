@@ -259,9 +259,12 @@ def build_leaderboard_result(job_dir: Path, returncode: int | None = None,
         )
     )
     if is_github_dataset:
+        # The saved source is job-scoped and trustworthy. The provenance file
+        # lives at a fixed machine-local path shared by every GitHub job, so it
+        # is only a fallback when the snapshot predates provenance capture.
         github_source = (saved_metadata.get("benchmark") or {}).get("dataset_source")
-        if GITHUB_DATASET_PROVENANCE.is_file():
-            github_source = runtime_github_source(selector) or github_source
+        if github_source is None and GITHUB_DATASET_PROVENANCE.is_file():
+            github_source = runtime_github_source(selector)
     metadata = job_metadata(
         selector, agent.get("model_name") or "unknown", agent.get("name") or "unknown",
         skills=agent.get("skills"), overrides=metadata, github_source=github_source,

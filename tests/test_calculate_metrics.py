@@ -319,6 +319,23 @@ def test_github_source_and_identity_survive_downloaded_resume(tmp_path, monkeypa
     assert second["run"]["status"] == "completed"
 
 
+def test_saved_dataset_source_wins_over_machine_local_provenance(tmp_path, monkeypatch):
+    """A shared provenance file must not replace a job's saved GitHub source."""
+    job = _job_dir(tmp_path)
+    _update(job / "config.json", lambda config: config.update(datasets=[{"path": "/tmp/cab-github-dataset/source/tasks"}]))
+    saved = _github(commit="a" * 40)
+    runtime = tmp_path / "source.json"
+    runtime.write_text(json.dumps(_github(commit="b" * 40)))
+    monkeypatch.setattr(leaderboard_results, "GITHUB_DATASET_PROVENANCE", runtime)
+    leaderboard_results.save_metadata(job, leaderboard_results.job_metadata(
+        "/tmp/cab-github-dataset/source/tasks", "model", "opencode", github_source=saved,
+    ))
+
+    result = leaderboard_results.build_leaderboard_result(job)
+
+    assert result["benchmark"]["dataset_source"] == saved
+
+
 @pytest.mark.parametrize("phase, present, expected", [
     (None, False, None),  # Field absent in an older or incomplete artifact.
     (None, True, 0),     # Harbor explicitly records a phase it never entered.

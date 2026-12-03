@@ -543,3 +543,12 @@ def test_local_cli_propagates_harbor_exit_status(monkeypatch, returncode, expect
         "--model-name", "model", "--server-url", "https://example.com",
     ])
     assert result.exit_code == expected, result.output
+
+
+def test_leaderboard_export_receives_harbor_status_not_tee_status():
+    """Logging failures must not report a successful Harbor run as failed."""
+    command = OpenshiftJob("test")._job_spec(["harbor", "run"])["spec"]["template"]["spec"]["containers"][0]["args"][0]
+
+    assert '"${harbor_status[0]}"' in command
+    # The pod still exits with the combined status (including a tee failure).
+    assert 'exit "$harbor_rc"' in command
