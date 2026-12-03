@@ -156,6 +156,12 @@ def run(
     agent_version: Annotated[
         Optional[str], typer.Option(help="Pin agent to a specific version (overrides agent_versions.toml)")
     ] = None,
+    leaderboard_metadata: Annotated[
+        Optional[Path], typer.Option(help="Optional overrides for automatically collected job metadata")
+    ] = None,
+    leaderboard_metadata_json: Annotated[
+        Optional[str], typer.Option(help="Inline leaderboard metadata JSON (used by the queue)")
+    ] = None,
     max_retries: Annotated[
         Optional[int], typer.Option(help="Max retry attempts per task (default: 1)")
     ] = None,
@@ -181,6 +187,22 @@ def run(
     ] = False,
 ):
     """Run a benchmark with full Harbor configuration support."""
+    from coding_agent_bench.leaderboard_results import (
+        job_metadata, runtime_github_source, save_metadata, try_export_on_completion,
+    )
+
+    if leaderboard_metadata is not None and leaderboard_metadata_json is not None:
+        raise typer.BadParameter("Use only one leaderboard metadata option")
+    metadata = None
+    if leaderboard_metadata is not None or leaderboard_metadata_json is not None:
+        import json
+
+        try:
+            metadata = json.loads(leaderboard_metadata.read_text() if leaderboard_metadata is not None else leaderboard_metadata_json)
+            if not isinstance(metadata, dict):
+                raise ValueError("Leaderboard metadata must be a JSON object")
+        except (OSError, ValueError) as error:
+            raise typer.BadParameter(str(error)) from error
     if api_key is not None and api_key_env is not None:
         raise typer.BadParameter("Use only one of --api-key or --api-key-env")
     if api_key_env:
@@ -210,6 +232,9 @@ def run(
             typer.echo("Error: Cannot use `--remote` with `--dry-run`. Dry run mode is not available on remote")
         typer.echo("Running job on remote server...")
         job = OpenshiftJob(job_name=job_name)
+        # Rebuild argv for the in-pod invocation: secrets and client-side
+        # metadata paths must not be forwarded, while the parsed metadata is
+        # passed inline so the remote command keeps it.
         remote_args = []
         skip_next = False
         for arg in sys.argv[1:]:
@@ -221,9 +246,16 @@ def run(
             if arg in ("--api-key", "--api-key-env"):
                 skip_next = True
                 continue
-            if arg.startswith("--api-key=") or arg.startswith("--api-key-env="):
+            if arg.startswith(("--api-key=", "--api-key-env=")):
+                continue
+            if arg in ("--leaderboard-metadata", "--leaderboard-metadata-json"):
+                skip_next = True
+                continue
+            if arg.startswith(("--leaderboard-metadata=", "--leaderboard-metadata-json=")):
                 continue
             remote_args.append(arg)
+        if metadata is not None:
+            remote_args = [*remote_args, "--leaderboard-metadata-json", json.dumps(metadata)]
         command = ["coding-agent-bench", "run", *remote_args]
         
         # Parse before script if provided
@@ -291,6 +323,11 @@ def run(
         if dry_run:
             return
 
+        metadata = job_metadata(
+            dataset, model_name, agent.value, version=agent_version, skills=skills,
+            overrides=metadata, github_source=runtime_github_source(dataset),
+        )
+        save_metadata(job_dir, metadata)
         proc = subprocess.Popen(harbor_command, env={**os.environ, **extra_envs})
         try:
             proc.wait()
@@ -307,8 +344,10 @@ def run(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            try_export_on_completion(job_dir, 130)
             raise SystemExit(130)
         typer.echo(f"Job output dir: {job_dir}")
+        try_export_on_completion(job_dir, proc.returncode)
         # The pod's logging/upload wrapper must observe Harbor's failure status.
         raise typer.Exit(proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
 
