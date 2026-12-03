@@ -117,10 +117,23 @@ class FlowJob:
         self.pauses = []
         self.ready_waits = 0
 
-    def _job_spec(self, command):
+    def _job_spec(
+        self,
+        command,
+        before_script=None,
+        model_api_key_secret=None,
+        provider_envs=None,
+        provider_policy_sha256=None,
+    ):
         return {}
 
-    def _resume_job_spec(self, shell_command):
+    def _resume_job_spec(
+        self,
+        shell_command,
+        model_api_key_secret=None,
+        provider_envs=None,
+        provider_policy_sha256=None,
+    ):
         return {}
 
     async def _run_oc_command(self, command, stdin_data=None):

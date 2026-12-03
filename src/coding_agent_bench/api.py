@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field, SecretStr, field_validator
-from typing import Optional
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from typing import Any, Optional
 
 import asyncio
 import logging
@@ -15,11 +15,16 @@ from pathlib import Path
 
 from coding_agent_bench.builder import SupportedAgent, HarborCommandBuilder
 from coding_agent_bench.intake.validation import validate_server_url
-from coding_agent_bench.job import OpenshiftJob, _build_logged_shell_step
+from coding_agent_bench.job import (
+    OpenshiftJob,
+    _build_logged_shell_step,
+    _provider_env_names,
+)
 from coding_agent_bench.nebius_utils import NebiusInstanceManager, RESOURCE_CONFIG_REGISTRY, get_model_max_concurrency
 from coding_agent_bench.models import ModelConfig, MODEL_REGISTRY
 from coding_agent_bench.utils import (
     parse_extra_harbor_lines,
+    redact_command_for_display,
     validate_extra_harbor_flags,
     validate_remote_skill_sources,
 )
@@ -29,6 +34,20 @@ from coding_agent_bench.ui import build_submit_form_html
 from coding_agent_bench import VERSION
 from coding_agent_bench.preemption import CANCELLED_ERROR_TYPE, PAUSE_PLUGIN
 from coding_agent_bench.resume import is_resume_command, resume_options, results_job_name
+from coding_agent_bench.providers import primary_provider_id
+from coding_agent_bench.subagents import (
+    build_provider_policy,
+    inline_policy_argument,
+    inline_provider_argument,
+    inline_subagent_argument,
+    load_subagent_definitions,
+    load_subagent_providers,
+    policy_metadata,
+    provider_policy_sha256,
+    validate_persisted_provider_policy,
+    validate_subagent_configuration,
+    validate_subagent_provider_policy,
+)
 
 import getpass
 import json
@@ -487,6 +506,18 @@ class CreateJobRequest(BaseModel):
         default_factory=list,
         description="Public Git skill sources in org/name[@ref] or HTTP(S) URL form",
     )
+    subagents: list[str] = Field(
+        default_factory=list,
+        description="OpenCode subagent Markdown definitions",
+    )
+    subagent_policy: Optional[str] = Field(
+        None,
+        description="Markdown policy appended to each task instruction",
+    )
+    subagent_providers: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="OpenCode provider mappings used by subagents",
+    )
     extra_harbor_flags: list[str] = Field(
         default_factory=list,
         description="Extra Harbor CLI arguments, one shell-style argument fragment per line",
@@ -497,6 +528,53 @@ class CreateJobRequest(BaseModel):
         description="Stable key used to safely retry creation of the same job",
     )
 
+    @field_validator("job_name")
+    @classmethod
+    def validate_job_name(cls, value: str) -> str:
+        """Keep job artifacts and persisted policies inside the jobs root."""
+        if (
+            not value
+            or not value.strip()
+            or value in {".", ".."}
+            or "/" in value
+            or "\\" in value
+            or "\x00" in value
+            or Path(value).is_absolute()
+        ):
+            raise ValueError(
+                "job_name must be a single relative path component"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_subagents(self):
+        if not (
+            self.subagents
+            or self.subagent_policy is not None
+            or self.subagent_providers
+        ):
+            return self
+        if self.agent != SupportedAgent.opencode:
+            raise ValueError("Subagents are only supported for OpenCode")
+        if not self.subagents:
+            raise ValueError("Subagent policy and providers require a subagent")
+        primary_id = primary_provider_id(self.server_url)
+        definitions = load_subagent_definitions(
+            [inline_subagent_argument(markdown) for markdown in self.subagents]
+        )
+        providers = load_subagent_providers(
+            self.subagent_providers, primary_provider_id=primary_id
+        )
+        if self.subagent_policy is not None:
+            policy_metadata(inline_policy_argument(self.subagent_policy))
+        validate_subagent_configuration(
+            definitions,
+            providers,
+            self.model_name,
+            primary_provider_id=primary_id,
+        )
+        return self
+
     @field_validator("extra_harbor_flags")
     @classmethod
     def validate_extra_flags(cls, values: list[str]) -> list[str]:
@@ -504,7 +582,9 @@ class CreateJobRequest(BaseModel):
         from coding_agent_bench.cli import get_cab_option_names
 
         tokens = parse_extra_harbor_lines(values)
-        validate_extra_harbor_flags(tokens, get_cab_option_names())
+        validate_extra_harbor_flags(
+            tokens, get_cab_option_names(), strict=True
+        )
         return values
 
 
@@ -587,6 +667,9 @@ class JobStore:
                 resumed_by_job_id TEXT,
                 github_dataset TEXT,
                 github_token_required INTEGER NOT NULL DEFAULT 0,
+                provider_envs TEXT NOT NULL DEFAULT '[]',
+                provider_policy TEXT,
+                provider_policy_sha256 TEXT,
                 model_api_key_required INTEGER NOT NULL DEFAULT 0
             )"""
         )
@@ -615,6 +698,16 @@ class JobStore:
             )
         if "github_dataset" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN github_dataset TEXT")
+        if "provider_envs" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN provider_envs TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "provider_policy" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN provider_policy TEXT")
+        if "provider_policy_sha256" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN provider_policy_sha256 TEXT"
+            )
         if "github_token_required" not in columns:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN github_token_required INTEGER NOT NULL DEFAULT 0"
@@ -658,6 +751,9 @@ class JobStore:
         resume_parent_id: str | None = None,
         github_dataset: GitHubDataset | None = None,
         github_token_required: bool = False,
+        provider_envs: list[str] | None = None,
+        provider_policy: list[dict] | None = None,
+        provider_policy_sha256: str | None = None,
         model_api_key_required: bool = False,
     ) -> bool:
         """Insert a job, optionally claiming a failed checkpoint in the same transaction.
@@ -677,8 +773,8 @@ class JobStore:
                     return False
             conn.execute(
                 "INSERT INTO jobs "
-                "(job_id, job_name, agent, dataset, model_name, server_url, command, status, idempotency_key, results_job_name, github_dataset, github_token_required, model_api_key_required) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(job_id, job_name, agent, dataset, model_name, server_url, command, status, idempotency_key, results_job_name, github_dataset, github_token_required, provider_envs, provider_policy, provider_policy_sha256, model_api_key_required) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     job_name,
@@ -692,6 +788,9 @@ class JobStore:
                     results_job_name or job_name,
                     github_dataset.model_dump_json() if github_dataset else None,
                     int(github_token_required),
+                    json.dumps(sorted(set(provider_envs or ()))),
+                    json.dumps(provider_policy) if provider_policy is not None else None,
+                    provider_policy_sha256,
                     int(model_api_key_required),
                 ),
             )
@@ -910,8 +1009,13 @@ async def _verify_api_key(key: str = Depends(_api_key_header)) -> str:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Start queue workers and cleanly stop them with the FastAPI application."""
-    global _shutting_down, _nebius
+    global _job_event, _shutting_down, _nebius
     _shutting_down = False
+    # Each application lifespan runs in its own event loop (notably across
+    # TestClient instances). An Event is bound to the loop that first awaits
+    # it, so rebind a fresh Event for this lifespan instead of reusing one
+    # from a previous loop.
+    _job_event = asyncio.Event()
 
     # Initialize Nebius orchestrator if enabled
     background_tasks: list[asyncio.Task] = []
@@ -1438,6 +1542,76 @@ async def _restore_jobs() -> bool:
         )
     return has_recoverable_nebius
 
+def _stored_provider_policy(row: dict) -> tuple[frozenset[str], list | None]:
+    """Parse persisted provider credential names and policy metadata."""
+    try:
+        stored_value = json.loads(row.get("provider_envs") or "[]")
+        if not isinstance(stored_value, list) or not all(
+            isinstance(name, str) for name in stored_value
+        ):
+            raise ValueError("Stored provider credentials must be a list of names")
+        stored = frozenset(stored_value)
+        policy = (
+            json.loads(row["provider_policy"])
+            if row.get("provider_policy")
+            else None
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError("Stored provider metadata is not valid JSON") from exc
+    return stored, policy
+
+
+def _authorize_provider_policy(
+    row: dict, server_url: str | None
+) -> list | None:
+    """Reauthorize the persisted subagent provider graph against current operator policy.
+
+    Queue-side current-policy validation happens here, with the operator's
+    environment available. The task pod later verifies only the per-job policy
+    digest. Operator-managed subagent provider credentials are rejected because this
+    integration deliberately does not inject them into untrusted task pods.
+    """
+    stored, policy = _stored_provider_policy(row)
+    if not policy:
+        if stored:
+            raise ValueError(
+                "Legacy job has stored provider credentials but no provider "
+                "policy; resubmit the job"
+            )
+        return None
+    primary_id = primary_provider_id(server_url or "")
+    required = validate_persisted_provider_policy(
+        policy, primary_provider_id=primary_id
+    )
+    if required:
+        raise ValueError(
+            "Operator-managed subagent provider credentials are not supported for queue "
+            "jobs; use a credential-free subagent provider or the primary model"
+        )
+    if stored != frozenset(required):
+        raise ValueError(
+            "Stored provider credential set is no longer authorized; resubmit "
+            "the job"
+        )
+    digest = row.get("provider_policy_sha256")
+    if not digest:
+        raise ValueError(
+            "Stored provider policy has no recorded authorization digest; "
+            "resubmit the job"
+        )
+    if provider_policy_sha256(policy) != digest:
+        raise ValueError(
+            "Stored provider policy failed its integrity check; resubmit the job"
+        )
+    return policy
+
+
+def _resume_provider_envs(row: dict, server_url: str | None) -> frozenset[str]:
+    """Reauthorize persisted provider credentials for resume."""
+    _authorize_provider_policy(row, server_url)
+    return frozenset()
+
+
 async def _run_job(
     job_id: str,
     command: list[str],
@@ -1447,6 +1621,7 @@ async def _run_job(
     nebius_instance_name: str | None = None,
     queued_job: QueuedJob | None = None,
     model_api_key_secret: str | None = None,
+    provider_policy_sha256: str | None = None,
 ):
     """Validate, run, and monitor an OpenShift Job."""
     if server_url:
@@ -1468,16 +1643,16 @@ async def _run_job(
         if not adopt_existing:
             is_resume = is_resume_command(command)
             if is_resume:
-                job_spec = (
-                    oj._resume_job_spec(command[2], model_api_key_secret=model_api_key_secret)
-                    if model_api_key_secret
-                    else oj._resume_job_spec(command[2])
+                job_spec = oj._resume_job_spec(
+                    command[2],
+                    model_api_key_secret=model_api_key_secret,
+                    provider_policy_sha256=provider_policy_sha256,
                 )
             else:
-                job_spec = (
-                    oj._job_spec(command, model_api_key_secret=model_api_key_secret)
-                    if model_api_key_secret
-                    else oj._job_spec(command)
+                job_spec = oj._job_spec(
+                    command,
+                    model_api_key_secret=model_api_key_secret,
+                    provider_policy_sha256=provider_policy_sha256,
                 )
             if queued_job and queued_job.github_dataset:
                 job_spec = oj.with_github_dataset(job_spec)
@@ -1691,6 +1866,7 @@ async def _process_queued_job(queued: QueuedJob) -> None:
     model_config: ModelConfig | None = None
     nebius_instance_name: str | None = None
     row: dict | None = None
+    provider_policy_sha256: str | None = None
     try:
         row = job_store.get(job_id)
         if not row:
@@ -1739,6 +1915,7 @@ async def _process_queued_job(queued: QueuedJob) -> None:
             await _retry_pause_finalize(job_id, oj)
             return
 
+        provider_policy_sha256 = row.get("provider_policy_sha256")
         if model_api_key_required:
             if queued.model_api_key:
                 await oj.create_model_api_key_secret(queued.model_api_key, queue_owned=True)
@@ -1754,6 +1931,23 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                     error="Model API credential is unavailable; submit a new job with a fresh key",
                 )
                 return
+        # Reauthorize the subagent provider graph before any paused-recovery
+        # side effect or pod creation. The task pod later verifies only the
+        # per-job policy digest, never the global operator policy.
+        try:
+            _authorize_provider_policy(row, server_url)
+            if _provider_env_names(command):
+                raise ValueError(
+                    "Operator-managed subagent provider credentials are not supported "
+                    "for queue jobs"
+                )
+        except ValueError as exc:
+            job_store.update_status(
+                job_id,
+                JobStatus.FAILED,
+                error=f"Credential authorization failed: {exc}",
+            )
+            return
         if row["status"] == JobStatus.PAUSED.value:
             if not await _recover_paused_job(row):
                 return
@@ -1824,7 +2018,10 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                     command = list(command)
                     # AWS also uses uv run: update URLs only after restoring the config.
                     parent_step = _build_parent_env_shell_step(py_job_dir)
-                    if parent_step in command[2]:
+                    if (
+                        parent_step in command[2]
+                        and "coding_agent_bench.resume verify" in command[2]
+                    ):
                         command[2] = command[2].replace(parent_step, parent_step + step, 1)
                     else:
                         # Queued/paused commands from an older image embed the old
@@ -1859,6 +2056,7 @@ async def _process_queued_job(queued: QueuedJob) -> None:
                 adopt_existing=adopt_existing,
                 nebius_instance_name=nebius_instance_name,
                 model_api_key_secret=model_api_key_secret,
+                provider_policy_sha256=provider_policy_sha256,
                 **({"queued_job": queued} if queued.github_dataset else {}),
             )
         except InstancePreempted as e:
@@ -2242,11 +2440,19 @@ def build_cli_command(req: CreateJobRequest):
             command += ["--retry-include", exc]
     for skill in req.skills:
         command += ["--skill", skill]
+    for markdown in req.subagents:
+        command += ["--subagent", inline_subagent_argument(markdown)]
+    if req.subagent_policy is not None:
+        command += ["--subagent-policy", inline_policy_argument(req.subagent_policy)]
+    for provider in req.subagent_providers:
+        command += ["--subagent-provider", inline_provider_argument(provider)]
     if req.extra_harbor_flags:
         from coding_agent_bench.cli import get_cab_option_names
 
         extra_args = parse_extra_harbor_lines(req.extra_harbor_flags)
-        validate_extra_harbor_flags(extra_args, get_cab_option_names())
+        validate_extra_harbor_flags(
+            extra_args, get_cab_option_names(), strict=True
+        )
         command += ["--", *extra_args]
 
     return command
@@ -2276,12 +2482,25 @@ def _job_create_response(row: dict, message: str) -> CreateJobResponse:
         command = []
     if not isinstance(command, list):
         command = []
+    command = redact_command_for_display(command)
     return CreateJobResponse(
         message=message,
         job_id=row["job_id"],
         job_name=row["job_name"],
         command=command,
     )
+
+
+def _job_response(row: dict) -> JobResponse:
+    """Return job data without echoing credential-bearing command arguments."""
+    public_row = dict(row)
+    try:
+        command = json.loads(public_row["command"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        command = []
+    if isinstance(command, list):
+        public_row["command"] = json.dumps(redact_command_for_display(command))
+    return JobResponse(**public_row)
 
 
 @router.post("/jobs", response_model=CreateJobResponse)
@@ -2313,6 +2532,48 @@ async def create_job(
         validate_remote_skill_sources(req.skills)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    # Queue submitters are potentially untrusted. Enforce operator endpoint,
+    # npm, and credential-to-host policy at the API boundary. The local CLI
+    # keeps the permissive provider behavior.
+    subagent_envs: frozenset[str] = frozenset()
+    provider_policy = None
+    primary_id = primary_provider_id(req.server_url)
+    if req.subagent_providers:
+        try:
+            definitions = validate_subagent_provider_policy(
+                req.subagent_providers, primary_provider_id=primary_id
+            )
+            subagent_envs = frozenset(
+                variable
+                for definition in definitions
+                for variable in definition.required_api_key_envs()
+            )
+            provider_policy = build_provider_policy(definitions)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    # Operator-managed subagent provider credentials must never enter an untrusted task
+    # container: benchmark instructions can read the whole process environment.
+    # Credential-free subagent providers and the request-scoped primary key remain
+    # supported; operator-credential subagent providers fail closed.
+    if subagent_envs:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Operator-managed subagent provider credentials are not supported for "
+                "queue jobs: "
+                + ", ".join(sorted(subagent_envs))
+                + ". Use a credential-free subagent provider or the primary model."
+            ),
+        )
+
+    # Queue jobs never forward operator subagent provider credentials; the request
+    # supplies at most the per-job primary key via X-Model-API-Key.
+    provider_envs: set[str] = set()
+    provider_policy_sha = (
+        provider_policy_sha256(provider_policy) if provider_policy is not None else None
+    )
 
     submitted_dataset = req.dataset
     if req.github_dataset:
@@ -2375,6 +2636,9 @@ async def create_job(
             idempotency_key=idempotency_key,
             github_dataset=req.github_dataset,
             github_token_required=token is not None,
+            provider_envs=sorted(provider_envs),
+            provider_policy=provider_policy,
+            provider_policy_sha256=provider_policy_sha,
             model_api_key_required=model_api_key is not None,
         )
     except sqlite3.IntegrityError:
@@ -2394,12 +2658,17 @@ async def create_job(
     _job_event.set()
 
     # Return a success response
-    return CreateJobResponse(message="Job created.", job_id=job_id, job_name=req.job_name, command=command)
+    return CreateJobResponse(
+        message="Job created.",
+        job_id=job_id,
+        job_name=req.job_name,
+        command=redact_command_for_display(command),
+    )
 
 @router.get("/jobs", response_model=list[JobResponse])
 async def get_jobs(status: JobStatus | None = None):
     """List all jobs or filter by status."""
-    return [JobResponse(**row) for row in job_store.list(status)]
+    return [_job_response(row) for row in job_store.list(status)]
 
 
 @router.get("/jobs/{job_id}", response_model=JobResponse)
@@ -2408,7 +2677,7 @@ async def get_job(job_id: str):
     row = job_store.get(job_id)
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
-    return JobResponse(**row)
+    return _job_response(row)
 
 
 @router.delete("/jobs/{job_id}")
@@ -2546,6 +2815,11 @@ def _build_resume_shell_command(
     if server_url and _parse_nebius_url(server_url) is None:
         url_replace_step = _build_url_replace_shell_step(server_url, py_job_dir)
 
+    policy_check = shlex.join([
+        "uv", "run", "--no-sync", "--no-cache", "python", "-m",
+        "coding_agent_bench.resume", "verify", py_job_dir,
+    ])
+
     completion_check = shlex.join([
         "uv", "run", "--no-sync", "--no-cache", "python", "-m",
         "coding_agent_bench.resume", "complete", py_job_dir,
@@ -2579,6 +2853,7 @@ def _build_resume_shell_command(
         f" && {aws} s3 cp --recursive {results_uri} {job_dir}/"
         f"{_build_parent_env_shell_step(py_job_dir)}"
         f"{url_replace_step}"
+        f" && {policy_check}"
         f" && ({aws} s3api head-bucket --bucket results-staging >/dev/null 2>&1"
         f" || {aws} s3 mb s3://results-staging"
         f" || {aws} s3api head-bucket --bucket results-staging)"
@@ -2652,6 +2927,16 @@ async def resume_job(job_id: str, req: ResumeJobRequest = ResumeJobRequest(), re
     original_server_url = job_row.get("server_url", "")
     effective_server_url = req.server_url or original_server_url
 
+    # Reauthorize the persisted subagent provider graph against the current operator
+    # policy before the resume pod is created.
+    try:
+        resume_provider_policy = _authorize_provider_policy(
+            job_row, effective_server_url
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    resume_provider_policy_sha = job_row.get("provider_policy_sha256")
+
     # Validate nebius URLs the same way create_job does
     nebius_gpu_config = _parse_nebius_url(effective_server_url)
     if nebius_gpu_config is not None:
@@ -2708,6 +2993,9 @@ async def resume_job(job_id: str, req: ResumeJobRequest = ResumeJobRequest(), re
         results_job_name=original_job_name,
         github_dataset=source,
         github_token_required=github_token_required,
+        provider_envs=[],
+        provider_policy=resume_provider_policy,
+        provider_policy_sha256=resume_provider_policy_sha,
         model_api_key_required=model_api_key_required,
         **({"resume_parent_id": job_id} if claim_checkpoint else {}),
     )

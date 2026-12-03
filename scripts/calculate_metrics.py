@@ -1,13 +1,69 @@
 from pathlib import Path
 import json
 import argparse
+import re
 from pydantic import BaseModel, computed_field, model_validator
 from datetime import datetime
 import shlex
 
 from coding_agent_bench.models import MODEL_REGISTRY
+from coding_agent_bench.utils import (
+    SENSITIVE_ENV_KEYS,
+    SENSITIVE_JSON_KEYS,
+    _is_sensitive_key,
+    redact_command_for_display,
+)
 
 DEFAULT_GPU_COST_USD_PER_HOUR = 4
+
+# Bounds for report redaction. Valid job artifacts are far below these limits;
+# the bounds keep malformed or adversarially nested input from driving
+# unbounded recursion or parsing.
+_MAX_REDACTION_DEPTH = 32
+_MAX_REDACTION_TEXT_CHARS = 4 * 1024 * 1024
+# Fields whose values are expected to hold serialized JSON. A malformed value
+# there is replaced wholesale rather than passed through text redaction.
+_JSON_CONFIG_FIELDS = frozenset(
+    {"opencode_config", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"}
+)
+
+_ENV_PLACEHOLDER_RE = re.compile(
+    r"^(?:\{env:[A-Za-z_][A-Za-z0-9_]*\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})$"
+)
+_SENSITIVE_REPORT_KEY_RE = re.compile(
+    r"(?:^|[_-])"
+    r"(?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|"
+    r"secret(?:[_-]?key)?|client[_-]?secret|password)"
+    r"(?:$|[_-])",
+    re.IGNORECASE,
+)
+_CREDENTIAL_KEY_SUFFIXES = (
+    "apikey",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "authorization",
+    "secret",
+    "secretkey",
+    "clientsecret",
+    "password",
+)
+# Match ``"key": "value"`` in plain JSON rendering (``"apiKey": "..."``) and
+# in string-encoded JSON (``\"apiKey\":\"...\"``). The quote groups include
+# any escape backslashes so a closing quote at the same escaping level is
+# required, which avoids stopping at an escaped quote inside the value.
+_QUOTED_SENSITIVE_RE = re.compile(
+    r'(?P<prefix>(?P<quote>\\*")(?P<key>[^"\\]+)(?P=quote)'
+    r'\s*:\s*(?P<valuequote>\\*"))'
+    r'(?P<value>(?:[^"\\]|\\.)*?)'
+    r'(?P<suffix>(?P=valuequote))'
+)
+_ASSIGNMENT_RE = re.compile(
+    r"(?P<prefix>(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*)"
+    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"']*)(?P=quote)"
+    r"|(?P<bare>[^,;\n\r]+))"
+)
 
 
 class Metrics(BaseModel):
@@ -315,6 +371,7 @@ def average_metrics(metrics_list: list[Metrics], concurrencies: list[int] | None
 
 def prettify_command(args: list[str]):
     """Prettify a shell command with line breaks for easier reading."""
+    args = redact_command_for_display(args)
     lines = []
     i = 0
 
@@ -329,6 +386,141 @@ def prettify_command(args: list[str]):
 
     pretty_command = " \\\n  ".join(lines)
     return pretty_command
+
+
+def _is_env_placeholder(value) -> bool:
+    """Return True for a value that is only a ``{env:NAME}``/``${NAME}`` reference."""
+    return isinstance(value, str) and _ENV_PLACEHOLDER_RE.match(value) is not None
+
+
+def _is_sensitive_report_key(key: str) -> bool:
+    """Return True when a key names a credential in any supported spelling."""
+    if (
+        key in SENSITIVE_JSON_KEYS
+        or key in SENSITIVE_ENV_KEYS
+        or _is_sensitive_key(key)
+    ):
+        return True
+    if _SENSITIVE_REPORT_KEY_RE.search(key) is not None:
+        return True
+    return key.lower().endswith(_CREDENTIAL_KEY_SUFFIXES)
+
+
+def _redact_sensitive_value(value):
+    """Redact a value stored under a credential-named key, keeping placeholders."""
+    if _is_env_placeholder(value):
+        return value
+    return "<redacted>"
+
+
+def _redact_report_text(text: str) -> str:
+    """Redact credential assignments in non-JSON text.
+
+    Handles both plain JSON rendering and escaped, string-encoded JSON. Pure
+    environment placeholders are preserved; ordinary prose is left untouched.
+    """
+    def redact_quoted(match: re.Match) -> str:
+        if not _is_sensitive_report_key(match.group("key")):
+            return match.group(0)
+        value = match.group("value")
+        if _is_env_placeholder(value):
+            return match.group(0)
+        return f"{match.group('prefix')}<redacted>{match.group('suffix')}"
+
+    def redact_assignment(match: re.Match) -> str:
+        if not _is_sensitive_report_key(match.group("key")):
+            return match.group(0)
+        if match.group("quoted") is not None:
+            value = match.group("quoted")
+            quote = match.group("quote")
+        else:
+            value = match.group("bare").strip()
+            quote = ""
+        if _is_env_placeholder(value):
+            return match.group(0)
+        if quote:
+            return f"{match.group('prefix')}{quote}<redacted>{quote}"
+        return f"{match.group('prefix')}<redacted>"
+
+    text = _QUOTED_SENSITIVE_RE.sub(redact_quoted, text)
+    return _ASSIGNMENT_RE.sub(redact_assignment, text)
+
+
+def _redact_report_string(
+    value: str, depth: int, parent_key: str | None = None
+) -> str:
+    """Redact a string value, recursing into string-encoded JSON containers."""
+    if _is_env_placeholder(value):
+        return value
+    stripped = value.strip()
+    if stripped.startswith(("{", "[")):
+        if len(value) > _MAX_REDACTION_TEXT_CHARS:
+            return "<redacted: oversized JSON>"
+        try:
+            document = json.loads(value)
+        except (json.JSONDecodeError, RecursionError):
+            if parent_key in _JSON_CONFIG_FIELDS:
+                # Fail closed: never emit a config value we could not parse.
+                return "<redacted: invalid JSON>"
+            return _redact_report_text(value)
+        if isinstance(document, (dict, list)):
+            if depth >= _MAX_REDACTION_DEPTH:
+                return "<redacted: too deeply nested>"
+            try:
+                return json.dumps(
+                    _redact_sensitive_json(document, depth=depth + 1),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+            except (RecursionError, ValueError):
+                return "<redacted: too deeply nested>"
+    return _redact_report_text(value)
+
+
+def _redact_sensitive_json(value, depth: int = 0, parent_key: str | None = None):
+    """Recursively redact credentials in nested JSON, including encoded JSON."""
+    if depth > _MAX_REDACTION_DEPTH:
+        return "<redacted: too deeply nested>"
+    if isinstance(value, dict):
+        return {
+            key: (
+                _redact_sensitive_value(item)
+                if _is_sensitive_report_key(str(key))
+                else _redact_sensitive_json(
+                    item, depth=depth + 1, parent_key=str(key)
+                )
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_sensitive_json(
+                item, depth=depth + 1, parent_key=parent_key
+            )
+            for item in value
+        ]
+    if isinstance(value, str):
+        return _redact_report_string(value, depth=depth, parent_key=parent_key)
+    return value
+
+
+def _redact_json_text(text: str) -> str:
+    """Parse JSON text, redact it structurally, and render deterministically."""
+    if not isinstance(text, str):
+        text = str(text)
+    if len(text) > _MAX_REDACTION_TEXT_CHARS:
+        return "<redacted: oversized JSON>"
+    try:
+        document = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        # Fail closed: malformed report input must not pass through raw.
+        return "<redacted: invalid JSON>"
+    try:
+        redacted = _redact_sensitive_json(document)
+    except RecursionError:
+        return "<redacted: too deeply nested>"
+    return json.dumps(redacted, indent=4)
 
 def _reward_outcome_counts(result_dict: dict) -> tuple[int, int, int] | None:
     """(full, partial, zero) reward counts from a run's reward distribution.
@@ -403,9 +595,14 @@ def create_job_report(job_dirs: list[Path], metrics: Metrics, num_gpus: int = No
     num_tasks = result_dict["n_total_trials"]
     environment = config_dict["environment"]["type"]
     agent_config = config_dict["agents"][0]
-    model = (agent_config.get("model_name") or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL") or "<TODO>").replace("vllm/", "")
+    model = _split_provider_model(
+        agent_config.get("model_name")
+        or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL")
+        or "<TODO>"
+    )[1]
     harness = agent_config["name"]
     job_name = ", ".join(c["job_name"] for c in run_configs)
+    subagent_section = _subagent_report_section(agent_config, n_runs)
 
     # Results heading (marked as averaged when multiple runs)
     results_suffix = f" (avg of {n_runs} runs)" if n_runs > 1 else ""
@@ -475,18 +672,21 @@ def create_job_report(job_dirs: list[Path], metrics: Metrics, num_gpus: int = No
     # Build config/result sections: identical to the old single-run layout for 1 run,
     # labeled "Run N" subsections (ordered by start time) for multiple runs
     if n_runs == 1:
-        config_section = f"**`config.json`:**\n\n```json\n{config_json}\n```"
-        result_section = f"```json\n{result_json}\n```"
+        config_section = f"**`config.json`:**\n\n```json\n{_redact_json_text(config_json)}\n```"
+        result_section = f"```json\n{_redact_json_text(result_json)}\n```"
     else:
         config_section = "\n\n".join(
-            f"### Run {i + 1}: {run_configs[i]['job_name']}\n\n**`config.json`:**\n\n```json\n{(d / 'config.json').read_text()}\n```"
+            f"### Run {i + 1}: {run_configs[i]['job_name']}\n\n**`config.json`:**\n\n```json\n{_redact_json_text((d / 'config.json').read_text())}\n```"
             for i, d in enumerate(job_dirs)
         )
         result_section = "\n\n".join(
-            f"### Run {i + 1}: {run_configs[i]['job_name']}\n\n```json\n{(d / 'result.json').read_text()}\n```"
+            f"### Run {i + 1}: {run_configs[i]['job_name']}\n\n```json\n{_redact_json_text((d / 'result.json').read_text())}\n```"
             for i, d in enumerate(job_dirs)
         )
     
+    config_section = _redact_report_text(config_section)
+    result_section = _redact_report_text(result_section)
+
     # Create report
     report = report_template.format(
         run_date=run_date,
@@ -495,6 +695,7 @@ def create_job_report(job_dirs: list[Path], metrics: Metrics, num_gpus: int = No
         environment=environment,
         model=model,
         harness=harness,
+        subagent_section=subagent_section,
         job_name=job_name,
         score=round(metrics.score*100, 1),
         score_string=score_string,
@@ -529,14 +730,103 @@ def create_job_report(job_dirs: list[Path], metrics: Metrics, num_gpus: int = No
     return report
 
 
+def _subagent_report_section(agent_config: dict, n_runs: int = 1) -> str:
+    kwargs = agent_config.get("kwargs") or {}
+    metadata = kwargs.get("subagent_metadata")
+    if not metadata:
+        return ""
+
+    lines = ["", "## Subagents", f"**Harness Version:** {kwargs.get('version', 'unknown')}"]
+    if n_runs > 1:
+        lines.append(f"**Aggregated Runs:** {n_runs}")
+    for definition in metadata.get("definitions", []):
+        model = definition.get("model") or "primary model"
+        lines.append(
+            f"- **{definition.get('name', 'unknown')}:** {model} "
+            f"(sha256 `{definition.get('markdown_sha256', 'unknown')}`)"
+        )
+    for provider in metadata.get("providers", []):
+        lines.append(
+            f"- **Provider `{provider.get('name', 'unknown')}`:** "
+            f"source sha256 `{provider.get('sha256', 'unknown')}`, "
+            f"configuration sha256 "
+            f"`{provider.get('configuration_sha256', 'unknown')}`"
+        )
+    policy = metadata.get("escalation_policy")
+    if policy:
+        lines.append(
+            f"**Escalation Policy:** sha256 `{policy.get('sha256', 'unknown')}`"
+        )
+    lines.append(
+        "**Subagent invocation and cost metrics:** not collected by Harbor's "
+        "OpenCode adapter."
+    )
+    lines.append(
+        "**Invocation status:** not validated by this report; inspect OpenCode "
+        "tool errors before interpreting multi-agent results."
+    )
+    return "\n".join(lines)
+
+
+def _split_provider_model(raw_model: str) -> tuple[str, str]:
+    """Split an OpenCode model reference into (primary provider id, model)."""
+    for provider_id in ("vllm", "openai"):
+        prefix = provider_id + "/"
+        if raw_model.startswith(prefix):
+            return provider_id, raw_model[len(prefix):]
+    # Non-OpenCode agents store an unprefixed model; keep the default identity.
+    return "vllm", raw_model
+
+
 def run_identity(job_dir: Path) -> tuple:
-    """Identity of a run for averaging compatibility: dataset, model, harness."""
+    """Identity of a run for averaging compatibility.
+
+    The active primary provider id is part of the identity so native OpenAI and
+    vLLM runs for the same model name are not silently averaged. Endpoint-only
+    changes within a provider still compare equal (CR-2).
+    """
     config = json.loads((job_dir / "config.json").read_text())
     agent_config = config["agents"][0]
     dataset = config["datasets"][0].get("name") or config["datasets"][0].get("path")
-    model = (agent_config.get("model_name") or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL") or "").replace("vllm/", "")
+    provider_id, model = _split_provider_model(
+        agent_config.get("model_name")
+        or (agent_config.get("env") or {}).get("ANTHROPIC_MODEL")
+        or ""
+    )
     harness = agent_config["name"]
-    return (dataset, model, harness)
+    kwargs = agent_config.get("kwargs") or {}
+    metadata = kwargs.get("subagent_metadata")
+    opencode_config = kwargs.get("opencode_config")
+    if isinstance(opencode_config, str):
+        opencode_config = json.loads(opencode_config)
+    if metadata is None and opencode_config is None:
+        subagent_identity = None
+    else:
+        canonical_metadata = json.loads(json.dumps(metadata or {}))
+        for definition in canonical_metadata.get("definitions", []):
+            definition.pop("source", None)
+        for provider in canonical_metadata.get("providers", []):
+            provider.pop("source", None)
+            provider.pop("sha256", None)
+        canonical_policy = canonical_metadata.get("escalation_policy")
+        if isinstance(canonical_policy, dict):
+            canonical_policy.pop("source", None)
+        canonical_config = json.loads(json.dumps(opencode_config or {}))
+        for provider in (canonical_config.get("provider") or {}).values():
+            if isinstance(provider, dict):
+                options = provider.get("options")
+                if isinstance(options, dict):
+                    options.pop("baseURL", None)
+        subagent_identity = json.dumps(
+            {
+                "version": kwargs.get("version"),
+                "metadata": canonical_metadata,
+                "opencode_config": canonical_config,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return (dataset, provider_id, model, harness, subagent_identity)
 
 def main():
     args = parse_args()

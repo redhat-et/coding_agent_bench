@@ -11,6 +11,11 @@ from pydantic import SecretStr
 from coding_agent_bench.github_datasets import DATASET_ROOT, GitHubDataset
 
 from coding_agent_bench.preemption import PAUSE_REQUEST_PATH
+from coding_agent_bench.subagents import (
+    ALLOWED_PROVIDER_API_KEY_ENVS,
+    PROVIDER_POLICY_SHA256_ENV,
+    load_subagent_providers,
+)
 from coding_agent_bench.utils import storage_endpoint_url
 from coding_agent_bench import VERSION
 from coding_agent_bench.providers import MODEL_API_KEY_ENV
@@ -25,6 +30,39 @@ def _job_image() -> str:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _provider_env_names(command: list[str]) -> frozenset[str]:
+    """Read encoded subagent provider credential names without their values."""
+    names: set[str] = set()
+    for index, argument in enumerate(command):
+        if argument == "--subagent-provider" and index + 1 < len(command):
+            source = command[index + 1]
+        elif argument.startswith("--subagent-provider="):
+            source = argument.split("=", 1)[1]
+        else:
+            continue
+        for provider in load_subagent_providers([source]):
+            names.update(provider.required_api_key_envs())
+    return frozenset(
+        name for name in names if name in ALLOWED_PROVIDER_API_KEY_ENVS
+    )
+
+
+def _ensure_no_operator_provider_credentials(provider_envs) -> None:
+    """Fail closed instead of injecting operator subagent provider credentials.
+
+    Operator-managed subagent provider credentials are not permitted in queue task
+    containers: the benchmark task is untrusted code and can read any variable
+    in its environment. Credential-free subagent providers and the request-scoped
+    primary key remain supported.
+    """
+    names = sorted(set(provider_envs or ()))
+    if names:
+        raise ValueError(
+            "Operator-managed subagent provider credentials cannot be injected into a "
+            "task pod: " + ", ".join(names)
+        )
 
 
 def _build_logged_shell_step(command: list[str], job_dir: str) -> str:
@@ -150,8 +188,15 @@ class OpenshiftJob:
         spec["spec"]["backoffLimit"] = 0
         return spec
 
-    def _resume_job_spec(self, shell_command: str, model_api_key_secret: str | None = None) -> dict:
+    def _resume_job_spec(
+        self,
+        shell_command: str,
+        model_api_key_secret: str | None = None,
+        provider_envs=None,
+        provider_policy_sha256: str | None = None,
+    ) -> dict:
         """Build a pod spec for a resume job with a raw shell command."""
+        _ensure_no_operator_provider_credentials(provider_envs)
         env = [
             {"name": "HOME", "value": "/tmp"},
             {"name": "HARBOR_PARENT", "value": self._pod_name},
@@ -163,6 +208,10 @@ class OpenshiftJob:
                 "name": MODEL_API_KEY_ENV,
                 "valueFrom": {"secretKeyRef": {"name": model_api_key_secret, "key": "key"}},
             })
+        if provider_policy_sha256:
+            env.append(
+                {"name": PROVIDER_POLICY_SHA256_ENV, "value": provider_policy_sha256}
+            )
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -200,8 +249,11 @@ class OpenshiftJob:
         command: list[str],
         before_script: list[str] = None,
         model_api_key_secret: str | None = None,
+        provider_envs=None,
+        provider_policy_sha256: str | None = None,
     ) -> dict:
         """Build a benchmark pod that logs output and uploads results before exit."""
+        _ensure_no_operator_provider_credentials(provider_envs)
         # Queue pod names use the job UUID; artifacts use Harbor's --job-name.
         artifact_name = self._job_name
         for index, arg in enumerate(command):
@@ -229,6 +281,10 @@ class OpenshiftJob:
                         }
                     },
                 }
+            )
+        if provider_policy_sha256:
+            env.append(
+                {"name": PROVIDER_POLICY_SHA256_ENV, "value": provider_policy_sha256}
             )
         volumes = [{"name": "jobs", "emptyDir": {}}]
         volume_mounts = [{"name": "jobs", "mountPath": "/app/jobs"}]
@@ -664,10 +720,12 @@ class OpenshiftJob:
         command: list[str],
         before_script: list[str] = None,
         model_api_key_secret: str | None = None,
+        provider_policy_sha256: str | None = None,
     ):
         job_spec = self._job_spec(
             command, before_script,
             model_api_key_secret=model_api_key_secret,
+            provider_policy_sha256=provider_policy_sha256,
         )
         job_json = json.dumps(job_spec)
 
@@ -698,10 +756,15 @@ class OpenshiftJob:
         command: list[str],
         before_script: list[str] = None,
         model_api_key_secret: str | None = None,
+        provider_policy_sha256: str | None = None,
     ):
         return asyncio.run(
-            self.run_async(command, before_script,
-                           model_api_key_secret=model_api_key_secret)
+            self.run_async(
+                command,
+                before_script,
+                model_api_key_secret=model_api_key_secret,
+                provider_policy_sha256=provider_policy_sha256,
+            )
         )
 
     async def _cleanup_async(self):

@@ -87,6 +87,47 @@ class ParsingTests(unittest.TestCase):
             with pytest.raises(ValueError, match="blocked"):
                 validate_extra_harbor_flags(["--blocked=value"], set())
 
+    def test_strict_mode_blocks_cab_owned_harbor_flags(self):
+        for tokens in (
+            ["--extra-instruction-path", "/etc/passwd"],
+            ["--extra-instruction-path=/etc/passwd"],
+            ["--allow-agent-host", "169.254.169.254"],
+            ["--allow-agent-host=169.254.169.254"],
+        ):
+            with self.subTest(tokens=tokens):
+                with pytest.raises(ValueError, match="managed by coding-agent-bench"):
+                    validate_extra_harbor_flags(tokens, set(), strict=True)
+
+    def test_strict_mode_blocks_reserved_agent_kwargs(self):
+        for tokens in (
+            ["--ak", "opencode_config={}"],
+            ["--ak=opencode_config={}"],
+            ["--agent-kwarg", "subagent_metadata={}"],
+            ["--ak", "version=latest"],
+            ["--ak", "prompt_template_path=/var/run/secrets/token"],
+        ):
+            with self.subTest(tokens=tokens):
+                with pytest.raises(ValueError, match="managed by coding-agent-bench"):
+                    validate_extra_harbor_flags(tokens, set(), strict=True)
+
+    def test_strict_mode_blocks_reserved_agent_envs(self):
+        for tokens in (
+            ["--ae", "OPENCODE_CONFIG_CONTENT={}"],
+            ["--ae=OPENCODE_CONFIG=/tmp/config.json"],
+            ["--agent-env", "OPENCODE_CONFIG_DIR=/tmp"],
+        ):
+            with self.subTest(tokens=tokens):
+                with pytest.raises(ValueError, match="managed by coding-agent-bench"):
+                    validate_extra_harbor_flags(tokens, set(), strict=True)
+
+    def test_non_strict_mode_keeps_local_passthrough(self):
+        validate_extra_harbor_flags(
+            ["--allow-agent-host=api.example.com"], set(), strict=False
+        )
+        validate_extra_harbor_flags(
+            ["--ak", "version=latest"], set(), strict=False
+        )
+
 
 class BuilderPassthroughTests(unittest.TestCase):
     def test_extra_args_are_appended_after_generated_arguments(self):
@@ -198,6 +239,22 @@ class QueuePassthroughTests(unittest.TestCase):
     def test_queue_rejects_cab_owned_extra_flag(self):
         with pytest.raises(ValidationError, match="already supported"):
             _request(extra_harbor_flags=["--agent=oracle"])
+
+    def test_queue_rejects_cab_managed_harbor_flags(self):
+        for flag in ("--extra-instruction-path", "--allow-agent-host"):
+            with self.subTest(flag=flag):
+                with pytest.raises(ValidationError, match="managed by coding-agent-bench"):
+                    _request(extra_harbor_flags=[f"{flag}=value"])
+
+    def test_queue_rejects_reserved_agent_options(self):
+        for fragment, key in (
+            ("--ak opencode_config={}", "opencode_config"),
+            ("--ae OPENCODE_CONFIG_CONTENT={}", "OPENCODE_CONFIG_CONTENT"),
+            ("--agent-kwarg version=latest", "version"),
+        ):
+            with self.subTest(fragment=fragment):
+                with pytest.raises(ValidationError, match=key):
+                    _request(extra_harbor_flags=[fragment])
 
 
 

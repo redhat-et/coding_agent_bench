@@ -11,7 +11,15 @@ from coding_agent_bench.providers import (
     MODEL_API_KEY_ENV,
     is_openai,
     is_openrouter,
+    primary_provider_id,
     resolve_provider,
+)
+from coding_agent_bench.subagents import (
+    load_subagent_definitions,
+    load_subagent_providers,
+    policy_metadata,
+    subagents_to_opencode_config,
+    validate_subagent_configuration,
 )
 
 
@@ -151,7 +159,7 @@ class OpenClawAgentConfig(AgentConfig):
 
 
 class OpenCodeAgentConfig(AgentConfig):
-    """OpenCode agent. Builds a JSON config with vLLM provider and context/output limits."""
+    """OpenCode agent. Builds a JSON config with the active primary provider."""
 
     name = "opencode"
     version = "1.18.1"
@@ -163,7 +171,7 @@ class OpenCodeAgentConfig(AgentConfig):
         base_url, api_key, _ = resolve_provider(server_url, kwargs.get("api_key"))
 
         native_openai = is_openai(server_url)
-        provider_id = "openai" if native_openai else "vllm"
+        provider_id = primary_provider_id(server_url)
         model = provider_id + "/" + model_name
         options = {"baseURL": base_url.rstrip("/").removesuffix("/v1") + "/v1"}
         if api_key:
@@ -190,23 +198,70 @@ class OpenCodeAgentConfig(AgentConfig):
             },
         }
 
-        # Harbor's OpenCode adapter writes this native config file immediately
-        # before execution. Supplying the provider here avoids relying solely
-        # on OPENCODE_CONFIG_CONTENT, which can be absent from the adapter's
-        # per-command environment in some task environments.
-        # Harbor parses --ak values as JSON; keep this as JSON text so nested
-        # provider options are reconstructed as a dictionary in the adapter.
-        agent_kwargs = {"opencode_config": json.dumps(opencode_config)}
-
+        subagents = load_subagent_definitions(kwargs.get("subagents"))
+        subagent_policy = kwargs.get("subagent_policy")
+        if subagent_policy is not None and not subagents:
+            raise ValueError(
+                "OpenCode subagent policy requires at least one subagent"
+            )
+        providers = load_subagent_providers(
+            kwargs.get("subagent_providers"),
+            primary_provider_id=provider_id,
+        )
         agent_env = {
             "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config),
         }
+        if providers and not subagents:
+            raise ValueError("OpenCode subagent providers require a subagent")
+        if subagents:
+            validate_subagent_configuration(
+                subagents,
+                providers,
+                model_name,
+                primary_provider_id=provider_id,
+            )
+            required_envs = {
+                variable
+                for provider in providers
+                for variable in provider.required_api_key_envs()
+            }
+            for provider in providers:
+                opencode_config["provider"][provider.name] = provider.config
+            for variable in sorted(required_envs):
+                if not os.environ.get(variable):
+                    raise ValueError(
+                        f"OpenCode subagent provider requires {variable} to be set"
+                    )
+                # Harbor resolves ${VAR} from its process environment at agent
+                # creation. Keeping the value as a template prevents it from
+                # appearing in --ae arguments and persisted job metadata.
+                agent_env[variable] = "${" + variable + "}"
+            opencode_config["agent"] = subagents_to_opencode_config(subagents)
+            metadata = {
+                "definitions": [
+                    definition.to_metadata() for definition in subagents
+                ],
+                "providers": [provider.to_metadata() for provider in providers],
+            }
+            if subagent_policy is not None:
+                metadata["escalation_policy"] = policy_metadata(subagent_policy)
+            agent_kwargs = {
+                "opencode_config": json.dumps(opencode_config),
+                "subagent_metadata": metadata,
+            }
+        else:
+            # Harbor's OpenCode adapter writes this native config file
+            # immediately before execution. Harbor parses --ak values as JSON,
+            # so keep this as JSON text for nested provider options.
+            agent_kwargs = {"opencode_config": json.dumps(opencode_config)}
+
+        agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config)
         if api_key:
-            agent_env[MODEL_API_KEY_ENV] = api_key
+            # Keep the primary key as a process-environment template so it
+            # never appears in the persisted command or process argv.
+            agent_env[MODEL_API_KEY_ENV] = "${" + MODEL_API_KEY_ENV + "}"
         return AgentConfigResult(
-            model=model,
-            agent_env=agent_env,
-            agent_kwargs=agent_kwargs,
+            model=model, agent_env=agent_env, agent_kwargs=agent_kwargs
         )
 
 

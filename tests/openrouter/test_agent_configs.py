@@ -1,7 +1,5 @@
 import json
 
-import pytest
-
 from coding_agent_bench.agents.configs import (
     ClaudeCodeAgentConfig,
     OpenClawAgentConfig,
@@ -81,9 +79,36 @@ def test_opencode_openrouter():
     provider = cfg["provider"]["vllm"]
     assert provider["options"]["baseURL"] == "https://openrouter.ai/api/v1"
     assert provider["options"]["apiKey"] == "{env:CAB_MODEL_API_KEY}"
-    assert result.agent_env["CAB_MODEL_API_KEY"] == "sk-or-test"
+    # The primary key is kept as a template so it never enters the persisted
+    # command or process argv; Harbor resolves it from the process environment.
+    assert result.agent_env["CAB_MODEL_API_KEY"] == "${CAB_MODEL_API_KEY}"
     assert json.loads(result.agent_kwargs["opencode_config"])["provider"]["vllm"]["options"] == provider["options"]
     assert "openai/gpt-4o" in provider["models"]
+    assert "sk-or-test" not in json.dumps(result.agent_kwargs)
+    assert "sk-or-test" not in result.agent_env["OPENCODE_CONFIG_CONTENT"]
+
+
+def test_opencode_openrouter_with_reviewer_provider(monkeypatch):
+    """A local/trusted reviewer provider keeps its own credential template."""
+    fake_key = "sk-or-distinctive-fake-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", fake_key)
+    result = OpenCodeAgentConfig().configure(
+        model_name="openai/gpt-4o",
+        server_url="https://openrouter.ai/api",
+        api_key="primary-key",
+        subagents=["examples/opencode/reviewer-subagent.md"],
+        subagent_providers=["examples/opencode/reviewer-provider.json"],
+    )
+    cfg = json.loads(result.agent_env["OPENCODE_CONFIG_CONTENT"])
+    assert cfg["provider"]["vllm"]["options"]["apiKey"] == "{env:CAB_MODEL_API_KEY}"
+    assert (
+        cfg["provider"]["openrouter"]["options"]["apiKey"]
+        == "{env:OPENROUTER_API_KEY}"
+    )
+    assert result.agent_env["CAB_MODEL_API_KEY"] == "${CAB_MODEL_API_KEY}"
+    assert result.agent_env["OPENROUTER_API_KEY"] == "${OPENROUTER_API_KEY}"
+    assert fake_key not in json.dumps(result.agent_kwargs)
+    assert fake_key not in result.agent_env["OPENCODE_CONFIG_CONTENT"]
 
 
 def test_opencode_default_no_key():

@@ -19,7 +19,10 @@ def test_model_api_key_is_passed_as_agent_environment(monkeypatch, tmp_path):
     )
 
     ae_values = [command[index + 1] for index, value in enumerate(command) if value == "--ae"]
-    assert "CAB_MODEL_API_KEY=model-key" in ae_values
+    # The request-scoped key is forwarded as a process-environment template so
+    # it never appears in the persisted command or process argv.
+    assert "CAB_MODEL_API_KEY=${CAB_MODEL_API_KEY}" in ae_values
+    assert "CAB_MODEL_API_KEY=model-key" not in ae_values
 
 
 def test_cleanup_deletes_only_inactive_queue_owned_secrets(monkeypatch):

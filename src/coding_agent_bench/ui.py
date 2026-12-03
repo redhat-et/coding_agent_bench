@@ -205,6 +205,118 @@ function parseListField(fieldId) {{
         .filter(Boolean);
 }}
 
+function syncSubagentRemoveButtons() {{
+    const container = document.getElementById('opencode_subagents_container');
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const entries = container.querySelectorAll('.subagent-entry');
+    entries.forEach((entry) => {{
+        const button = entry.querySelector('.subagent-remove');
+        if (button) button.style.display = entries.length > 1 ? 'inline-block' : 'none';
+    }});
+}}
+
+function removeSubagentEntry(button) {{
+    const entry = button.closest('.subagent-entry');
+    if (!entry) return;
+    const container = document.getElementById('opencode_subagents_container');
+    if (container.querySelectorAll('.subagent-entry').length > 1) {{
+        entry.remove();
+    }} else {{
+        const textarea = entry.querySelector('.subagent-markdown');
+        if (textarea) textarea.value = '';
+    }}
+    syncSubagentRemoveButtons();
+}}
+
+function createSubagentEntry(value) {{
+    const container = document.getElementById('opencode_subagents_container');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'subagent-entry';
+    wrapper.style.marginBottom = '0.5rem';
+    const textarea = document.createElement('textarea');
+    textarea.className = 'subagent-markdown';
+    textarea.rows = 6;
+    textarea.style.cssText = 'width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;';
+    textarea.placeholder = 'OpenCode subagent markdown with YAML frontmatter (name, description, mode: subagent).';
+    if (value) textarea.value = value;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'subagent-remove';
+    remove.textContent = 'Remove subagent';
+    remove.style.cssText = 'margin-top: 0.25rem;';
+    remove.addEventListener('click', () => removeSubagentEntry(remove));
+    wrapper.appendChild(textarea);
+    wrapper.appendChild(remove);
+    container.appendChild(wrapper);
+    return textarea;
+}}
+
+function addSubagentEntry() {{
+    createSubagentEntry('').focus();
+    syncSubagentRemoveButtons();
+}}
+
+function syncProviderRemoveButtons() {{
+    const container = document.getElementById('opencode_providers_container');
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const entries = container.querySelectorAll('.provider-entry');
+    entries.forEach((entry) => {{
+        const button = entry.querySelector('.provider-remove');
+        if (button) button.style.display = entries.length > 1 ? 'inline-block' : 'none';
+    }});
+}}
+
+function removeProviderEntry(button) {{
+    const entry = button.closest('.provider-entry');
+    if (!entry) return;
+    const container = document.getElementById('opencode_providers_container');
+    if (container.querySelectorAll('.provider-entry').length > 1) {{
+        entry.remove();
+    }} else {{
+        const textarea = entry.querySelector('.subagent-provider-json');
+        if (textarea) textarea.value = '';
+    }}
+    syncProviderRemoveButtons();
+}}
+
+function createProviderEntry(value) {{
+    const container = document.getElementById('opencode_providers_container');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'provider-entry';
+    wrapper.style.marginBottom = '0.5rem';
+    const textarea = document.createElement('textarea');
+    textarea.className = 'subagent-provider-json';
+    textarea.rows = 6;
+    textarea.style.cssText = 'width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;';
+    textarea.placeholder = '{{"my-provider":{{"npm":"@ai-sdk/openai-compatible","options":{{"baseURL":"https://...","apiKey":"{{env:MY_PROVIDER_API_KEY}}"}},"models":{{"my-model":{{}}}}}}}}';
+    if (value) textarea.value = value;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'provider-remove';
+    remove.textContent = 'Remove provider';
+    remove.style.cssText = 'margin-top: 0.25rem;';
+    remove.addEventListener('click', () => removeProviderEntry(remove));
+    wrapper.appendChild(textarea);
+    wrapper.appendChild(remove);
+    container.appendChild(wrapper);
+    return textarea;
+}}
+
+function addProviderEntry() {{
+    createProviderEntry('').focus();
+    syncProviderRemoveButtons();
+}}
+
+function parseProviderEntry(raw) {{
+    try {{
+        return JSON.parse(raw);
+    }} catch (error) {{
+        throw new Error(
+            'Subagent provider JSON is invalid: ' + error.message
+        );
+    }}
+}}
+
 async function submitJob(event) {{
     event.preventDefault();
     updateJobName();
@@ -260,6 +372,26 @@ async function submitJob(event) {{
             .map((skill) => skill.trim())
             .filter(Boolean);
         if (skills.length) formData.skills = skills;
+        if (formData.agent === 'opencode') {{
+            const subagents = [];
+            document.querySelectorAll('#opencode_subagents_container .subagent-markdown').forEach((el) => {{
+                const value = el.value.trim();
+                if (value) subagents.push(value);
+            }});
+            if (subagents.length) formData.subagents = subagents;
+
+            const subagentPolicy = document.getElementById('opencode_subagent_policy').value.trim();
+            if (subagentPolicy) formData.subagent_policy = subagentPolicy;
+
+            const providers = [];
+            const providerFields = document.querySelectorAll('#opencode_providers_container .subagent-provider-json');
+            for (const field of providerFields) {{
+                const raw = field.value.trim();
+                if (!raw) continue;
+                providers.push(parseProviderEntry(raw));
+            }}
+            if (providers.length) formData.subagent_providers = providers;
+        }}
         if (githubRepository) {{
             formData.github_dataset = {{
                 repository_url: githubRepositoryUrl,
@@ -392,6 +524,8 @@ document.getElementById('job_name').addEventListener('input', () => {{
 
 updateJobName();
 checkApiKey();
+syncSubagentRemoveButtons();
+syncProviderRemoveButtons();
 </script>
 """
 
@@ -508,6 +642,38 @@ def _build_advanced_fields_html(
                       style="width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;"
                       placeholder="Comma-separated Git sources, e.g. org/repo@main"></textarea>
             <small style="color: #666;">Provide Git sources separated by commas.</small>
+        </div>
+        <div style="grid-column: 1 / -1;">
+            <label style="display: block; font-weight: bold; margin-bottom: 0.25rem;">OpenCode Subagents (Markdown)</label>
+            <div id="opencode_subagents_container">
+                <div class="subagent-entry" style="margin-bottom: 0.5rem;">
+                    <textarea id="opencode_subagent" name="opencode_subagent" class="subagent-markdown" rows="6"
+                              style="width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;"
+                              placeholder="OpenCode-only. YAML frontmatter with name, description, and mode: subagent. Any role is allowed (architect, implementer, tester, reviewer, ...)."></textarea>
+                    <button type="button" class="subagent-remove" onclick="removeSubagentEntry(this)" style="margin-top: 0.25rem;">Remove subagent</button>
+                </div>
+            </div>
+            <button type="button" onclick="addSubagentEntry()" style="margin-top: 0.25rem;">+ Add subagent</button>
+            <small style="color: #666; display: block;">Add one entry per subagent. Subagents are role-agnostic; reviewers are just one example.</small>
+        </div>
+        <div style="grid-column: 1 / -1;">
+            <label for="opencode_subagent_policy" style="display: block; font-weight: bold; margin-bottom: 0.25rem;">OpenCode Escalation Policy (Markdown)</label>
+            <textarea id="opencode_subagent_policy" name="opencode_subagent_policy" rows="4"
+                      style="width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;"
+                      placeholder="Optional guidance appended to each task instruction. Requires a subagent."></textarea>
+        </div>
+        <div style="grid-column: 1 / -1;">
+            <label style="display: block; font-weight: bold; margin-bottom: 0.25rem;">OpenCode Subagent Providers (JSON)</label>
+            <div id="opencode_providers_container">
+                <div class="provider-entry" style="margin-bottom: 0.5rem;">
+                    <textarea id="opencode_subagent_provider" name="opencode_subagent_provider" class="subagent-provider-json" rows="6"
+                              style="width: 100%; padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace;"
+                              placeholder='OpenCode provider mapping, e.g. {"my-provider":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://...","apiKey":"{env:MY_PROVIDER_API_KEY}"},"models":{"my-model":{}}}}'></textarea>
+                    <button type="button" class="provider-remove" onclick="removeProviderEntry(this)" style="margin-top: 0.25rem;">Remove provider</button>
+                </div>
+            </div>
+            <button type="button" onclick="addProviderEntry()" style="margin-top: 0.25rem;">+ Add provider</button>
+            <small style="color: #666;">One JSON object per provider. Credentials must use OpenCode environment-variable interpolation, never a raw API key. Each subagent model "provider/model" must reference a configured provider or the primary model.</small>
         </div>
         <div style="grid-column: 1 / -1;">
             <label for="before_script" style="display: block; font-weight: bold; margin-bottom: 0.25rem;">Before Script</label>

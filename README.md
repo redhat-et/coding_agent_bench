@@ -209,6 +209,164 @@ Pin a tag or named branch with `@ref` (or in the full URL) when comparing
 benchmark runs. Harbor resolves the reference to a commit and records that
 commit in the job lock file for reproducibility.
 
+### Use OpenCode Subagents
+
+OpenCode custom subagents are **generic, role-agnostic agents**. A code
+**reviewer is only one example**: the same mechanism configures architects,
+implementers, test-generation agents, documentation writers, research agents,
+debugging agents, security auditors, and any other role expressible as a
+Markdown definition. There is no fixed enumeration of roles and no built-in
+assumption that a subagent is read-only.
+
+A subagent is a Markdown file with YAML frontmatter. Coding Agent Bench requires
+`name`, `description`, and `mode: subagent`. The Markdown body becomes the
+subagent's system prompt. Optional `model` (`provider/model` format) selects an
+independent model; if omitted the subagent uses the primary model. Optional
+`permission`, `tools`, `temperature`, `top_p`, and other OpenCode metadata are
+preserved and passed through to OpenCode for native validation.
+
+Subagents are supported only with `--agent opencode`; other harnesses reject the
+option. Pass one or more definitions with the repeatable `--subagent`, optional
+provider mappings with the repeatable `--subagent-provider`, and one optional
+delegation policy with `--subagent-policy`.
+
+```sh
+uv run coding-agent-bench run \
+    --agent opencode \
+    --dataset swe-bench/swe-bench-verified \
+    --model-name my-primary-model \
+    --server-url http://my-primary-server:8000 \
+    --subagent ./examples/opencode/architect-subagent.md \
+    --subagent ./examples/opencode/implementer-subagent.md \
+    --subagent ./examples/opencode/test-generation-subagent.md \
+    --subagent-provider ./examples/opencode/multi-subagent-providers.json \
+    --subagent-policy ./examples/opencode/multi-subagent-policy.md
+```
+
+The same set can be submitted through the API (`POST /jobs`) as `subagents`
+(a list of Markdown strings), `subagent_providers` (a list of provider mapping
+objects), and `subagent_policy` (Markdown). In the web UI, open **Submit New Job
+→ Advanced Options** with the `opencode` agent and use **+ Add subagent** and
+**+ Add provider** to build multiple heterogeneous entries; each is submitted
+together. See `examples/opencode/README.md` for CLI, API, and UI walkthroughs.
+
+The original single editable example remains the read-only reviewer
+(`examples/opencode/reviewer-subagent.md`,
+`reviewer-provider.json`, `reviewer-escalation-policy.md`). Replace
+`REPLACE_WITH_REVIEWER_MODEL_ID` with the reviewer model to evaluate. An
+independent provider mapping (`reviewer-provider.json`) demonstrates a separate
+OpenRouter endpoint, model, and context/output limits; it references an
+operator-managed credential (`OPENROUTER_API_KEY`) and is therefore suitable for
+trusted local CLI runs only (see the credential boundary below).
+
+#### What is configurable per subagent
+
+| Setting | Handled by | Notes |
+| --- | --- | --- |
+| `name`, `description`, `mode` | Framework (validated) | `mode: subagent` required |
+| System prompt (body) | Framework | Copied verbatim as the prompt |
+| `model` | Framework (validated) | Must reference the primary provider or a configured provider/model |
+| Provider, `baseURL` endpoint | Framework (validated) | Endpoint/credential binding enforced for queue jobs |
+| Credential env names | Framework (validated) | Matched against the fixed allowlist and host binding |
+| `permission`, `tools` | Passed through | Native OpenCode validation; roles may be read-only or writable |
+| `temperature`, `top_p`, other frontmatter | Passed through | Native OpenCode validation |
+
+Multiple heterogeneous subagents run in one job; each keeps its own prompt,
+model, provider, endpoint, tools, and permissions. A subagent provider that is
+declared must be referenced by a subagent, and every referenced `model-id` must
+exist in that provider's `models`.
+
+#### Delegation guidance
+
+`--subagent-policy` / `subagent_policy` is a **single job-wide** Markdown block
+appended to each task instruction. It steers when and which subagent the primary
+agent invokes; role-specific delegation instructions are expressed inside that
+one document (for example, "ask the architect before large changes, then send
+implementation to the implementer"). Delegation is **advisory**: the primary
+agent decides whether and where to call a subagent through OpenCode's `task`
+tool. The framework does not enforce an orchestration graph. Primary-agent
+settings exposed by the framework are the model, server URL, agent version,
+dataset, and skills; deeper native primary-agent configuration is outside the
+framework's current scope.
+
+#### Provider authentication: local vs queued
+
+| Scenario | Local CLI | Queued / remote job |
+| --- | --- | --- |
+| Primary model credential | `--api-key` / `--api-key-env` → `CAB_MODEL_API_KEY` | Per-job `X-Model-API-Key` Secret (`CAB_MODEL_API_KEY`) |
+| Subagent referencing the primary provider/model | Primary credential | Primary credential |
+| Credential-free subagent provider (no `apiKey`) | Supported | Supported |
+| Operator-managed subagent provider credential (e.g. `{env:OPENROUTER_API_KEY}`) | Supported for allowlisted env names | **Rejected (400)** |
+
+The primary model credential is request-scoped: it becomes a per-job Secret
+resolved as `CAB_MODEL_API_KEY`; it is never taken from `OPENROUTER_API_KEY`,
+never usable as a subagent provider credential, and never written to job
+metadata. Generated OpenCode configuration uses `{env:CAB_MODEL_API_KEY}` for the
+primary and `{env:VARIABLE}` for subagent provider options; the agent
+environment uses `${VARIABLE}` templates.
+
+**Credential support boundary.** Two credential domains are kept separate:
+
+- *Primary model key* — request-scoped, per-job Secret, retained across pause, a
+  fresh key required for manual resume, deleted on terminal cleanup.
+- *Operator-managed subagent provider credentials* — **not supported for
+  queue/API submissions.** A queue submission whose subagent provider references
+  any operator credential (for example `OPENROUTER_API_KEY`) fails closed with a
+  400. Benchmark task instructions are untrusted and can read every variable in
+  the task container, so this applies to **every subagent role — not only
+  reviewers.** Credential-free providers and subagents that use the primary
+  provider/model remain fully supported for queue jobs. Trusted local CLI runs
+  still resolve allowlisted operator credentials from the caller's environment.
+
+Provider credential environment variables must be chosen from the fixed
+allowlist `ALLOWED_PROVIDER_API_KEY_ENVS`; unlisted names are rejected. Queue/API
+submissions are validated more strictly than trusted local CLI runs. By default
+subagent provider endpoints must be public HTTPS; operators can set
+`CAB_PROVIDER_ALLOWED_HOSTS` to permit approved private or HTTP endpoints.
+Credential variables are bound to authorized hosts via
+`CAB_PROVIDER_CREDENTIAL_HOSTS` (JSON; common public providers have defaults),
+and an unbound or unmapped credential is rejected. The queue API also rejects
+passthrough of CAB-owned Harbor options such as
+`--extra-instruction-path`/`--allow-agent-host`, reserved `--ak`/`--ae`
+configuration, and every primary/subagent credential name (including
+`CAB_MODEL_API_KEY`). Local CLI runs keep the permissive behavior for
+experimental environments. See `.env.example` for the queue settings.
+
+Credential values are never written to job metadata. The queue stores only the
+subagent provider credential variable names a job requires, a non-secret
+provider policy record, and its canonical SHA-256 digest; it reauthorizes the
+policy against current operator settings on resume. The task pod receives only
+the request Secret reference and the per-job policy digest, never the global
+`CAB_*` policy allowlists. For remote/OpenShift jobs, escalation policies are
+persisted inside the job directory and verified against their recorded SHA-256
+on resume. A resumed job fails closed if a required credential is missing, an
+instruction file cannot be verified, the restored provider graph does not match
+its authorized digest, or the policy is no longer authorized. Local Docker runs
+keep temporary policy files.
+
+The primary key is visible to the agent, tools, and subprocesses while the task
+runs; per-job scope limits the blast radius. Operator subagent provider
+credentials never enter an untrusted queue task container. Active workloads
+retain credentials until terminated, so revocation is not retroactive.
+
+#### Reporting and limitations
+
+Harbor records the OpenCode version, primary model, subagent names and models,
+definition SHA-256 hashes, provider source/configuration hashes, and
+escalation-policy hash in the job configuration; reports include these details.
+Endpoint-only changes are excluded from aggregation compatibility while
+remaining visible in the full configuration. Harbor's current OpenCode adapter
+does not collect per-subagent invocation counts or costs, so reports state that
+those metrics are unavailable rather than estimating them.
+
+OpenCode 1.18.1 reports an unavailable subagent model as a JSON tool error and
+may still exit zero; Harbor 0.20.0 raises only for top-level OpenCode error
+events. The integration test captures this behavior so there is no silent
+fallback, but making an unavailable subagent model fail the Harbor trial
+requires an upstream Harbor or OpenCode change. The single job-wide delegation
+policy and the limited exposure of native primary-agent configuration are known
+limitations.
+
 ## Queue Service
 
 The queue service is a FastAPI application that can be deployed on OpenShift to queue and run benchmarks automatically.

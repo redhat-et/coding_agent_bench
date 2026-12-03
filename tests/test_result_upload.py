@@ -35,6 +35,7 @@ uv() {
             case "$4" in
                 parent) record parent ;;
                 endpoint) record url ;;
+                verify) record verify ;;
                 complete) record complete; shift; "$TEST_PYTHON" "$@" ;;
                 manifest)
                     if [ "$FAIL_STAGE" = "inventory-$8" ]; then
@@ -158,8 +159,8 @@ def test_upload_runs_after_harbor_and_preserves_exit_status(
     if resume:
         command = enqueue_resume(queue_api).command[2]
         expected = [
-            "download", "parent", "url", "head", "backup", "backup-marker",
-            "harbor", "upload", "upload-marker", "promote",
+            "download", "parent", "url", "verify", "head", "backup",
+            "backup-marker", "harbor", "upload", "upload-marker", "promote",
         ]
         if harbor_rc == 0:
             expected += ["complete", "cleanup"]
@@ -291,8 +292,9 @@ def test_managed_resume_updates_url_after_download(tmp_path, queue_api, monkeypa
 
     assert status == 0
     assert calls == [
-        "download", "parent", "url", "head", "backup", "backup-marker",
-        "harbor", "upload", "upload-marker", "promote", "complete", "cleanup",
+        "download", "parent", "url", "verify", "head", "backup",
+        "backup-marker", "harbor", "upload", "upload-marker", "promote",
+        "complete", "cleanup",
     ]
 
 

@@ -1,0 +1,50 @@
+{
+  "planner": {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "Architect planner",
+    "options": {
+      "baseURL": "https://planner.internal/v1"
+    },
+    "models": {
+      "architect-model": {
+        "name": "architect-model",
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        }
+      }
+    }
+  },
+  "coder": {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "Implementer",
+    "options": {
+      "baseURL": "https://coder.internal/v1"
+    },
+    "models": {
+      "implementer-model": {
+        "name": "implementer-model",
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        }
+      }
+    }
+  },
+  "tester": {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "Test author",
+    "options": {
+      "baseURL": "https://tester.internal/v1"
+    },
+    "models": {
+      "test-model": {
+        "name": "test-model",
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        }
+      }
+    }
+  }
+}

@@ -57,16 +57,35 @@ def test_missing_or_malformed_result_is_not_complete(tmp_path, monkeypatch, docu
 ])
 def test_transport_changes_update_all_metadata_but_not_artifacts(tmp_path, new_url, api_url):
     old_url = "http://198.51.100.10:8000/v1"
+    reviewer_url = "https://reviewer.example.com/api/v1"
     opencode = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {"vllm": {"options": {"baseURL": old_url, "apiKey": "NONE"}}},
+        "provider": {
+            "vllm": {"options": {"baseURL": old_url, "apiKey": "NONE"}},
+            "reviewer": {
+                "options": {
+                    "baseURL": reviewer_url,
+                    "apiKey": "{env:REVIEWER_API_KEY}",
+                }
+            },
+        },
         "mcp": {"tool": {"url": old_url}},
+        "agent": {
+            "reviewer": {"mode": "subagent", "model": "reviewer/reviewer-model"},
+            "debugger": {"mode": "subagent", "model": "vllm/debugger-model"},
+        },
     }
-    agent = {"name": "opencode", "env": {
-        "OPENAI_BASE_URL": old_url, "ANTHROPIC_BASE_URL": old_url,
-        "HOSTED_VLLM_API_BASE": old_url, "DOCS_URL": old_url,
-        "OPENCODE_CONFIG_CONTENT": json.dumps(opencode),
-    }}
+    agent = {
+        "name": "opencode",
+        "env": {
+            "OPENAI_BASE_URL": old_url,
+            "ANTHROPIC_BASE_URL": old_url,
+            "HOSTED_VLLM_API_BASE": old_url,
+            "DOCS_URL": old_url,
+            "OPENCODE_CONFIG_CONTENT": json.dumps(opencode),
+        },
+        "kwargs": {"opencode_config": json.loads(json.dumps(opencode))},
+    }
     environment = {"kwargs": {"persistent_env": {"HARBOR_PARENT": "old", "KEEP": "yes"}}}
     trial = {"agent": agent, "environment": environment}
     result = {"config": trial, "agent_result": {"url": old_url, "score": 1}}
@@ -105,14 +124,102 @@ def test_transport_changes_update_all_metadata_but_not_artifacts(tmp_path, new_u
         assert env["DOCS_URL"] == old_url
         embedded = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         assert embedded["provider"]["vllm"]["options"] == {"baseURL": api_url, "apiKey": "NONE"}
+        assert embedded["provider"]["reviewer"]["options"] == {
+            "baseURL": reviewer_url,
+            "apiKey": "{env:REVIEWER_API_KEY}",
+        }
         assert embedded["mcp"]["tool"]["url"] == old_url
         assert embedded["$schema"] == opencode["$schema"]
+        agent_config = config["agent"] if "agent" in config else config["agents"][0]
+        assert agent_config["kwargs"]["opencode_config"]["provider"]["vllm"][
+            "options"
+        ]["baseURL"] == api_url
+        assert (
+            agent_config["kwargs"]["opencode_config"]["agent"]["reviewer"]["model"]
+            == "reviewer/reviewer-model"
+        )
+        assert (
+            agent_config["kwargs"]["opencode_config"]["agent"]["debugger"]["model"]
+            == "vllm/debugger-model"
+        )
     assert loaded[task / "result.json"]["agent_result"] == result["agent_result"]
     assert artifact.read_bytes() == original_artifact
     first = {path: path.read_bytes() for path in documents}
     update_parent(tmp_path, "new-parent")
     update_endpoint(tmp_path, new_url)
     assert {path: path.read_bytes() for path in documents} == first
+
+
+def test_endpoint_update_without_subagents_updates_embedded_config(tmp_path):
+    old_url = "http://198.51.100.10:8000/v1"
+    agent = {
+        "name": "opencode",
+        "env": {
+            "OPENCODE_CONFIG_CONTENT": json.dumps(
+                {"provider": {"vllm": {"options": {"baseURL": old_url}}}}
+            )
+        },
+    }
+    (tmp_path / "config.json").write_text(
+        json.dumps({"agents": [agent], "environment": {"type": "docker"}})
+    )
+
+    update_endpoint(tmp_path, "http://203.0.113.20:9000")
+
+    updated = json.loads((tmp_path / "config.json").read_text())
+    embedded = json.loads(
+        updated["agents"][0]["env"]["OPENCODE_CONFIG_CONTENT"]
+    )
+    assert embedded["provider"]["vllm"]["options"]["baseURL"] == (
+        "http://203.0.113.20:9000/v1"
+    )
+
+
+def test_endpoint_update_rewrites_native_openai_primary_in_both_carriers(tmp_path):
+    old_url = "https://api.openai.com/v1"
+    reviewer_url = "https://reviewer.example.com/v1"
+    config_content = json.dumps(
+        {
+            "model": "openai/gpt-5",
+            "provider": {
+                "openai": {"options": {"baseURL": old_url}},
+                "reviewer": {"options": {"baseURL": reviewer_url}},
+            },
+        }
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "agents": [
+                    {
+                        "name": "opencode",
+                        "env": {"OPENCODE_CONFIG_CONTENT": config_content},
+                        # Harbor stores the agent kwarg as JSON text.
+                        "kwargs": {"opencode_config": config_content},
+                    }
+                ],
+                "environment": {"type": "docker"},
+            }
+        )
+    )
+
+    update_endpoint(tmp_path, "https://new-primary.example.com")
+
+    updated = json.loads((tmp_path / "config.json").read_text())
+    env_config = json.loads(
+        updated["agents"][0]["env"]["OPENCODE_CONFIG_CONTENT"]
+    )
+    kwargs_config = json.loads(updated["agents"][0]["kwargs"]["opencode_config"])
+
+    assert env_config["provider"]["openai"]["options"]["baseURL"] == (
+        "https://new-primary.example.com/v1"
+    )
+    assert kwargs_config["provider"]["openai"]["options"]["baseURL"] == (
+        "https://new-primary.example.com/v1"
+    )
+    # Reviewer endpoints are never retargeted by a primary endpoint change.
+    assert env_config["provider"]["reviewer"]["options"]["baseURL"] == reviewer_url
+    assert kwargs_config["provider"]["reviewer"]["options"]["baseURL"] == reviewer_url
 
 
 @pytest.mark.parametrize("auth_env", [
